@@ -18,7 +18,7 @@
 # 16. Scatter-angle inference: the batch median over the brightest spectra recovers the Tracer's ~110-115 deg geometry even when the single brightest spectrum is declined, and the deconvolution stores it instead of the 135 deg default
 # 17. Split line windows: L-alpha, L-beta, M and two-line K-beta sum their own line windows (not the whole spectrum, the pre-fix bug), K-alpha and one-line K-beta are unchanged, a split table saved before the fix is rebuilt on load, and models fitted on it are named for refitting until Update stamps them
 # 18. XGBoost across xgboost and caret releases: Bayesian tuning reads xgb.cv's best iteration under xgboost 1.x and 3.x, rawModel is saved as UBJSON, calRDS rebuilds boosters this xgboost can't use from rawModel and names the rest, tuning grids match the installed caret, caret can train XGBoost (fails while caret is older than 7.1 with xgboost 3.x), XGBoost Linear is a real linear booster, the XGBoost Type control shows the type that trains, and the per-element Preprocess setting defaults to None and survives a reload
-# 19. Normalization defaults: a new curve starts on Total Counts below 17 keV and on ROI +/- 5 keV on the SNIP baseline above, cut where zero-padded spectra's data end (a line past that starts on Total Counts), Cal Curves loads those defaults on an element switch (placeholder models included), and saved or older CalTables keep their normalization
+# 19. Normalization defaults: every new curve starts on ROI +/- 8 keV around its line on the SNIP baseline, cut where the spectra's data end (zero padding ignored); a line with no window to centre starts on Total Counts of the SNIP baseline; Cal Curves loads the default on an element switch (placeholder models included), and saved or older CalTables keep their normalization
 # 20. Spectrum page element lines: K, L and M pickers take any number of elements, the markers are each series' lines scaled per series with one boxed label drawn in front, marker colours follow the element, and Absorption Edges mirrors the picked elements' absorption below zero with their edges labelled
 # 21. Spectrum page performance: loading spectra and energy alignment run no deconvolution, Deconvolute runs one, displays report the last run without starting one, and a zoomed plot draws only its window
 # Usage: Rscript tests/release_check.R [path/to/cal.quant] [path/to/spectra_dir] [fp_quant] [examples_dir] [high_energy_mca]
@@ -1338,18 +1338,28 @@ check("Preprocess is saved per element: None by default and for older calibratio
 message("\n-- 19. Normalization defaults for new calibration curves --")
 same19 <- function(a, b) isTRUE(all.equal(a, b))
 norm19 <- function(ct) list(as.numeric(ct$NormType[1]), as.numeric(ct$Min[1]), as.numeric(ct$Max[1]), as.character(ct$ComptonType[1]))
-tc19 <- list(2, 11, 11.2, "Raw")
-check("new curves start on Total Counts below 17 keV and on ROI +/- 5 keV around the line on the SNIP baseline above, by the line's own emission (a custom line's by its window centre)", {
+roi19 <- function(lo, hi) list(3, lo, hi, "Baseline")
+tcs19 <- list(2, 11, 11.2, "Baseline")
+# Synthetic spectra for the RData file type: full range to 40 keV, and two that report zero counts above their data (from 20 keV and from 15 keV).
+e19 <- seq(0.7, 40, by = 0.02)
+pad19 <- function(cut) do.call(rbind, lapply(c("A", "B", "C"), function(s) data.frame(Spectrum = s, Energy = e19, CPS = ifelse(e19 < cut, 50 + 10 * sin(e19), 0))))
+full19_file <- file.path(tempdir(), "cloudcal_full_range.rds"); saveRDS(pad19(41), full19_file)
+pad19_file <- file.path(tempdir(), "cloudcal_zero_padded.rds"); saveRDS(pad19(20), pad19_file)
+short19_file <- file.path(tempdir(), "cloudcal_short.rds"); saveRDS(pad19(15), short19_file)
+file19 <- function(path) data.frame(name = basename(path), datapath = path, stringsAsFactors = FALSE)
+check("one default for every line and beam: ROI +/- 8 keV around the line on the SNIP baseline, kept within 0 and the data's end; a line with no window to centre starts on Total Counts of the SNIP baseline", {
     defs19 <- data.frame(Name = c("HighWindow", "LowWindow"), EnergyMin = c(20, 5), EnergyMax = c(21, 6), stringsAsFactors = FALSE)
-    d19 <- function(el) norm19(defaultCalConditions(el, 10, definitions = defs19)$CalTable)
-    same19(d19("Fe.K.alpha"), tc19) && same19(d19("Nb.K.alpha"), tc19) && same19(d19("Pb.L.beta"), tc19) && same19(d19("Total"), tc19) &&
-        same19(d19("Mo.K.alpha"), list(3, 12.48, 22.48, "Baseline")) && same19(d19("Sn.K.alpha"), list(3, 20.27, 30.27, "Baseline")) &&
-        same19(d19("U.L.beta"), list(3, 12.22, 22.22, "Baseline")) && same19(d19("HighWindow"), list(3, 15.5, 25.5, "Baseline")) &&
-        same19(d19("LowWindow"), tc19) && same19(norm19(deleteCalConditions("Sn.K.alpha")$CalTable), list(3, 20.27, 30.27, "Baseline"))
+    d19 <- function(el, top) norm19(defaultCalConditions(el, 10, definitions = defs19, energy.max = top)$CalTable)
+    same19(d19("Rb.K.alpha", 40), roi19(5.4, 21.4)) && same19(d19("Fe.K.alpha", 40), roi19(0, 14.4)) && same19(d19("Na.K.alpha", 40), roi19(0, 9.04)) &&
+        same19(d19("Sn.K.alpha", 40), roi19(17.27, 33.27)) && same19(d19("Pb.L.beta", 40), roi19(4.61, 20.61)) &&
+        same19(d19("HighWindow", 40), roi19(12.5, 28.5)) && same19(d19("LowWindow", 40), roi19(0, 13.5)) && same19(d19("Total", 40), tcs19) &&
+        same19(d19("Rb.K.alpha", 15), roi19(5.4, 15)) && same19(d19("Fe.K.alpha", 15), roi19(0, 14.4)) && same19(d19("Sn.K.alpha", 15), tcs19) &&
+        same19(d19("Rb.K.alpha", NULL), roi19(5.4, 21.4)) &&
+        same19(norm19(deleteCalConditions("Rb.K.alpha", energy.max = 40)$CalTable), roi19(5.4, 21.4)) && same19(norm19(deleteCalConditions("Rb.K.alpha")$CalTable), roi19(5.4, 21.4))
 })
 check("a CalTable saved without normalization columns still reads as Time, 11-11.2 keV and Raw for any line, and saved normalization is kept", {
     read19 <- function(el, saved = NULL){
-        p <- defaultCalConditions(el, 5)
+        p <- defaultCalConditions(el, 5, energy.max = 40)
         keep <- setdiff(colnames(p$CalTable), c("NormType", "Min", "Max", "ComptonType"))
         p$CalTable <- if (is.null(saved)) p$CalTable[, keep] else cbind(p$CalTable[, keep], as.data.frame(saved, stringsAsFactors = FALSE))
         cl <- list(); cl[[el]] <- list(p)
@@ -1359,7 +1369,7 @@ check("a CalTable saved without normalization columns still reads as Time, 11-11
     same19(read19("Fe.K.alpha"), legacy) && same19(read19("Sn.K.alpha"), legacy) &&
         same19(read19("Sn.K.alpha", list(NormType = 2, Min = 2.5, Max = 2.8, ComptonType = "arPLS")), list(2, 2.5, 2.8, "arPLS"))
 })
-# An element switch pushes the element's normalization to its controls. The mock session keeps no input messages, so these masks record the pushes for one session; the defaults need no spectra.
+# An element switch pushes the element's normalization to its controls. The mock session keeps no input messages, so these masks record the pushes for one session.
 sec19 <- new.env()
 sec19$pushed <- list()
 updateSelectInput <- function(session, inputId, label = NULL, choices = NULL, selected = NULL){
@@ -1377,46 +1387,49 @@ try(testServer(app, {
              pushed = list(as.numeric(sec19$pushed$normcal), as.numeric(sec19$pushed$comptonmin), as.numeric(sec19$pushed$comptonmax), sec19$pushed$comptontype))
     }
     visit19 <- function(el){ session$setInputs(calcurveelement = el); session$flushReact(); shown19() }
-    # The static controls report at session start, before the Element selector exists.
-    session$setInputs(radiocal = 3, normcal = 1, comptonmin = 0, comptonmax = 0, comptontype = "Raw"); session$flushReact()
+    # Spectra reaching 40 keV, and the static controls, which report at session start before the Element selector exists.
+    session$setInputs(filetype = "RData", energynudge = 0, file1 = file19(full19_file), radiocal = 3, normcal = 1, comptonmin = 0, comptonmax = 0, comptontype = "Raw"); session$flushReact()
     sec19$fresh_fe <- visit19("Fe.K.alpha"); sec19$fresh_sn <- visit19("Sn.K.alpha")
     saved19 <- defaultCalConditions("Fe.K.alpha", 1)
     saved19$CalTable$NormType <- 1; saved19$CalTable$Min <- 2.5; saved19$CalTable$Max <- 2.8; saved19$CalTable$ComptonType <- "arPLS"
-    calSettings$calList <- list(Fe.K.alpha = list(saved19), Cd.K.alpha = list(deleteCalConditions("Cd.K.alpha")))
+    # A placeholder as defaultCalList builds it for an element with values but no model, from the calibration's spectra.
+    calSettings$calList <- list(Fe.K.alpha = list(saved19), Cd.K.alpha = list(deleteCalConditions("Cd.K.alpha", energy.max = 40)))
     sec19$loaded_ag <- visit19("Ag.K.alpha"); sec19$loaded_cd <- visit19("Cd.K.alpha")
     sec19$loaded_rb <- visit19("Rb.K.alpha"); sec19$loaded_fe <- visit19("Fe.K.alpha")
 }), silent = TRUE)
 rm(updateSelectInput, updateNumericInput)
 shows19 <- function(x, want) !is.null(x) && same19(x$held, want) && same19(x$pushed, want)
-check("Cal Curves loads a new element's defaults on a switch, in a fresh calibration and in a loaded one",
-    shows19(sec19$fresh_fe, tc19) && shows19(sec19$fresh_sn, list(3, 20.27, 30.27, "Baseline")) &&
-    shows19(sec19$loaded_ag, list(3, 17.16, 27.16, "Baseline")) && shows19(sec19$loaded_rb, tc19))
+check("Cal Curves loads the ROI/SNIP default on an element switch, for low and high lines alike, in a fresh calibration and in a loaded one",
+    shows19(sec19$fresh_fe, roi19(0, 14.4)) && shows19(sec19$fresh_sn, roi19(17.27, 33.27)) &&
+    shows19(sec19$loaded_ag, roi19(14.16, 30.16)) && shows19(sec19$loaded_rb, roi19(5.4, 21.4)))
 check("Cal Curves gives an element with only a placeholder model the defaults, and keeps an element's saved normalization",
-    shows19(sec19$loaded_cd, list(3, 18.17, 28.17, "Baseline")) && shows19(sec19$loaded_fe, list(1, 2.5, 2.8, "arPLS")))
-# Spectra that report zero counts above their data (here from 20 keV to 40 keV), saved for the RData file type.
-e19 <- seq(0.7, 40, by = 0.02)
-pad19 <- function(cut) do.call(rbind, lapply(c("A", "B", "C"), function(s) data.frame(Spectrum = s, Energy = e19, CPS = ifelse(e19 < cut, 50 + 10 * sin(e19), 0))))
-pad19_file <- file.path(tempdir(), "cloudcal_zero_padded.rds")
-saveRDS(pad19(20), pad19_file)
-check("spectraEnergyTop finds where zero-padded spectra's data end (ignoring a stray count), and the defaults cut the ROI there and give a line past it Total Counts", {
+    shows19(sec19$loaded_cd, roi19(15.17, 31.17)) && shows19(sec19$loaded_fe, list(1, 2.5, 2.8, "arPLS")))
+check("spectraEnergyTop finds where zero-padded spectra's data end (ignoring a stray count), and the default ROI stops there; a line past it starts on Total Counts of the SNIP baseline", {
     stray <- pad19(15); stray$CPS[stray$Spectrum == "A" & abs(stray$Energy - 39) < 0.011] <- 3
-    top20 <- spectraEnergyTop(pad19(20))
-    abs(top20 - 20) <= 0.1 && abs(spectraEnergyTop(stray) - 15) <= 0.1 && spectraEnergyTop(pad19(41)) >= 40 && is.null(spectraEnergyTop(pad19(0))) &&
-        same19(norm19(defaultCalConditions("Mo.K.alpha", 3, energy.max = top20)$CalTable), list(3, 12.48, top20, "Baseline")) &&
-        same19(norm19(defaultCalConditions("Sn.K.alpha", 3, energy.max = top20)$CalTable), tc19) &&
-        same19(norm19(defaultCalConditions("Sn.K.alpha", 3, energy.max = 40)$CalTable), list(3, 20.27, 30.27, "Baseline")) &&
-        same19(norm19(deleteCalConditions("Mo.K.alpha", energy.max = top20)$CalTable), list(3, 12.48, top20, "Baseline"))
+    top20 <- spectraEnergyTop(pad19(20)); top15 <- spectraEnergyTop(stray)
+    abs(top20 - 20) <= 0.1 && abs(top15 - 15) <= 0.1 && spectraEnergyTop(pad19(41)) >= 40 && is.null(spectraEnergyTop(pad19(0))) &&
+        same19(norm19(defaultCalConditions("Mo.K.alpha", 3, energy.max = top20)$CalTable), roi19(9.48, top20)) &&
+        same19(norm19(defaultCalConditions("Sn.K.alpha", 3, energy.max = top20)$CalTable), tcs19) &&
+        same19(norm19(defaultCalConditions("Rb.K.alpha", 3, energy.max = top15)$CalTable), roi19(5.4, top15)) &&
+        same19(norm19(deleteCalConditions("Mo.K.alpha", energy.max = top20)$CalTable), roi19(9.48, top20))
 })
 try(testServer(app, {
-    session$setInputs(filetype = "RData", energynudge = 0, file1 = data.frame(name = "zero padded.rds", datapath = pad19_file, stringsAsFactors = FALSE),
-        radiocal = 3, normcal = 1, comptonmin = 0, comptonmax = 0, comptontype = "Raw"); session$flushReact()
     held19 <- function() list(as.numeric(basichold$normtype), as.numeric(basichold$normmin), as.numeric(basichold$normmax))
+    session$setInputs(filetype = "RData", energynudge = 0, file1 = file19(pad19_file), radiocal = 3, normcal = 1, comptonmin = 0, comptonmax = 0, comptontype = "Raw"); session$flushReact()
     session$setInputs(calcurveelement = "Mo.K.alpha"); session$flushReact(); sec19$padded_mo <- held19()
     session$setInputs(calcurveelement = "Sn.K.alpha"); session$flushReact(); sec19$padded_sn <- held19()
+    session$setInputs(calcurveelement = "Rb.K.alpha"); session$flushReact(); sec19$padded_rb <- held19()
     sec19$padded_top <- spectraUsableTop()
+    # The same session on spectra that stop at 15 keV (major elements only).
+    session$setInputs(file1 = file19(short19_file)); session$flushReact()
+    sec19$short_top <- spectraUsableTop()
+    session$setInputs(calcurveelement = "Fe.K.alpha"); session$flushReact(); sec19$short_fe <- held19()
+    session$setInputs(calcurveelement = "Sr.K.alpha"); session$flushReact(); sec19$short_sr <- held19()
 }), silent = TRUE)
-check("Cal Curves on spectra that stop at 20 keV: Mo K-alpha's ROI ends at 20 keV and Sn K-alpha (25 keV) starts on Total Counts",
-    isTRUE(abs(sec19$padded_top - 20) <= 0.1) && same19(sec19$padded_mo, list(3, 12.48, sec19$padded_top)) && same19(sec19$padded_sn, list(2, 11, 11.2)))
+check("Cal Curves on spectra that stop at 20 and at 15 keV: the ROI stops at the data's end, and Sn K-alpha (25 keV), beyond the data, starts on Total Counts",
+    isTRUE(abs(sec19$padded_top - 20) <= 0.1) && isTRUE(abs(sec19$short_top - 15) <= 0.1) &&
+    same19(sec19$padded_mo, list(3, 9.48, sec19$padded_top)) && same19(sec19$padded_sn, list(2, 11, 11.2)) && same19(sec19$padded_rb, list(3, 5.4, sec19$padded_top)) &&
+    same19(sec19$short_fe, list(3, 0, 14.4)) && same19(sec19$short_sr, list(3, 6.17, sec19$short_top)))
 
 message("\n-- 20. Spectrum page element lines (K, L and M pickers) --")
 check("the K, L and M pickers offer each element that has lines in the series, and the markers are that series' lines from fluorescence.lines", {

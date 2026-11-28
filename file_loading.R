@@ -3002,9 +3002,8 @@ lineEnergy <- function(element.line, definitions=NULL){
     NA_real_
 }
 
-# Lines above ROI_NORM_ENERGY keV start on ROI normalization, a window of +/- ROI_NORM_HALF_WIDTH keV around the line.
-ROI_NORM_ENERGY <- 17
-ROI_NORM_HALF_WIDTH <- 5
+# New curves start on ROI normalization over a window of +/- ROI_NORM_HALF_WIDTH keV around the line. In a leave-one-out comparison on three calibrations (mudrock light and trace beams, obsidian at 50 kV; 2026-11), 8 keV on the SNIP baseline was the most robust width. It was never worse than 5 keV, always better than raw total counts, and close to the best width for every set, for linear and quadratic curves alike.
+ROI_NORM_HALF_WIDTH <- 8
 
 # Energy (keV) where the spectra's data end: the top of the highest 0.1 keV bin in which at least half the channels, pooled across spectra, have counts. Some instruments report zero counts above their usable range (to 40 keV when the data stop near 15 keV), so the axis maximum can sit far above the data. NULL when no channel has counts.
 spectraEnergyTop <- function(spectra, bin=0.1){
@@ -3021,15 +3020,15 @@ spectraEnergyTop <- function(spectra, bin=0.1){
     max(with_data) * bin
 }
 
-# The normalization a new calibration curve starts with, as the CalTable's NormType, Min, Max and ComptonType. Lines above ROI_NORM_ENERGY get ROI normalization around the line on the SNIP baseline ("Baseline"), with the window cut at energy.max, where the spectra's data end (spectraEnergyTop). All other lines get total counts on the raw spectrum, with the old 11-11.2 keV window kept for Min and Max: lines of unknown energy, and lines at or above energy.max, which have no data to normalize around.
+# The normalization a new calibration curve starts with, as the CalTable's NormType, Min, Max and ComptonType. It is the same for every line and beam: ROI normalization on the SNIP baseline ("Baseline") over +/- ROI_NORM_HALF_WIDTH keV around the line, kept between 0 and energy.max, where the spectra's data end (spectraEnergyTop). An unknown energy.max leaves the window uncut. A line with no window to centre (unknown energy, or at or beyond energy.max) starts on total counts of the SNIP baseline instead, with the old 11-11.2 keV window kept for Min and Max.
 defaultNormalization <- function(element, definitions=NULL, energy.max=NULL){
     energy <- lineEnergy(element, definitions)
     top <- suppressWarnings(as.numeric(energy.max)[1])
     if(!isTRUE(top > 0)) top <- Inf
-    if(isTRUE(energy > ROI_NORM_ENERGY && energy < top)){
-        list(NormType=3, Min=round(energy - ROI_NORM_HALF_WIDTH, 3), Max=round(min(energy + ROI_NORM_HALF_WIDTH, top), 3), ComptonType="Baseline")
+    if(isTRUE(energy < top)){
+        list(NormType=3, Min=round(max(0, energy - ROI_NORM_HALF_WIDTH), 3), Max=round(min(energy + ROI_NORM_HALF_WIDTH, top), 3), ComptonType="Baseline")
     } else {
-        list(NormType=2, Min=11, Max=11.2, ComptonType="Raw")
+        list(NormType=2, Min=11, Max=11.2, ComptonType="Baseline")
     }
 }
 

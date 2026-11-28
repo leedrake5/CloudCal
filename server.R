@@ -3852,7 +3852,7 @@ shinyServer(function(input, output, session) {
             n
         })
 
-        # Where the loaded spectra's data end, for the normalization defaults; NULL (no cut) until spectra load.
+        # Where the loaded spectra's data end, which cuts the default ROI window there; NULL until spectra load, leaving the window uncut.
         spectraUsableTop <- reactive({
             spectraEnergyTop(tryCatch(dataHold(), error=function(e) NULL))
         })
