@@ -21,6 +21,7 @@
 # 19. Normalization defaults: every new curve starts on ROI +/- 8 keV around its line on the SNIP baseline, cut where the spectra's data end (zero padding ignored); a line with no window to centre starts on Total Counts of the SNIP baseline; Cal Curves loads the default on an element switch (placeholder models included), and saved or older CalTables keep their normalization
 # 20. Spectrum page element lines: K, L and M pickers take any number of elements, the markers are each series' lines scaled per series with one boxed label drawn in front, marker colours follow the element, and Absorption Edges mirrors the picked elements' absorption below zero with their edges labelled
 # 21. Spectrum page performance: loading spectra and energy alignment run no deconvolution, Deconvolute runs one, displays report the last run without starting one, and a zoomed plot draws only its window
+# 22. Spectrum page plotly engine: the interactive plot carries the ggplot plot's content as compact JSON; in the browser dragging pans, scrolling or pinching zooms and refits y, labels follow the view, a double-click returns to the full spectrum; on a touch screen one finger pans, two fingers zoom, a tap reads out a spectrum and a double tap returns to the full spectrum, without scrolling the page; every mode renders in the app with ggplot as the default
 # Usage: Rscript tests/release_check.R [path/to/cal.quant] [path/to/spectra_dir] [fp_quant] [examples_dir] [high_energy_mca]
 # Default paths point at local CloudCal Evaluation files; the exit status is nonzero if any check fails.
 
@@ -1545,6 +1546,114 @@ check("Deconvolute runs one deconvolution (not two), the Net view reuses it, and
     identical(sec21$after_button, 1L) && identical(sec21$after_net, 1L) && isTRUE(sec21$reports_last))
 check("a zoomed Spectrum plot draws only its window's rows (plus the axis margin)",
     length(sec21$zoom_rows) == 2 && sec21$zoom_rows[1] < sec21$zoom_rows[2] / 10 && sec21$zoom_span[1] >= 6 - 0.17 && sec21$zoom_span[2] <= 7 + 0.17)
+
+message("\n-- 22. Spectrum page plotly engine --")
+e22 <- seq(0.7, 37, by = 0.025)
+pk22 <- function(mu, a, s = 0.08) a * exp(-0.5 * ((e22 - mu) / s)^2)
+base22 <- 40 * exp(-((e22 - 18) / 9)^2) + 5
+data22 <- data.frame(Spectrum = rep(c("A", "B"), each = length(e22)), Energy = rep(e22, 2),
+    CPS = c(base22 + pk22(6.40, 900) + pk22(10.55, 260) + pk22(12.61, 170) + pk22(14.17, 500), 1.1 * base22 + pk22(6.40, 700) + pk22(14.17, 650)))
+picks22 <- list(K = c("Fe", "Sr", "As"), L = "Pb", M = NULL)
+plot22 <- function() spectrumPlotly(data22, markers = spectrumLineMarkers(picks22), slots = c(Fe = 1L, Sr = 2L, Pb = 3L), edges = picks22)
+check("the plotly engine draws the ggplot plot's content (spectra in ggplot's colours, the shared element-line data, the absorption panel, the variance band and Combo background) as compact JSON", {
+    w <- plot22(); tr <- w$x$data; o <- w$jsHooks$render[[1]]$data
+    v <- spectrumPlotly(data22, summary = data.frame(Energy = e22, Mean = base22, Min = 0.9 * base22, Max = 1.1 * base22), variance = TRUE, combo = data.frame(Energy = e22, CPS = base22))
+    js <- as.character(htmlwidgets:::toJSON(w))
+    identical(vapply(tr[1:2], function(t) t$line$color, ""), scales::hue_pal()(2)) && all(vapply(tr[1:2], function(t) t$type, "") == "scattergl") &&
+        length(w$x$layout$shapes) == nrow(spectrumLineData(spectrumLineMarkers(picks22), xlim = range(e22))$lines) && !is.null(w$x$layout$yaxis2) &&
+        identical(as.integer(o$spectra), 0:1) && length(o$lineGroups) == 4 && length(o$edgeGroups) == 4 &&
+        identical(vapply(v$x$data, function(t) t$name, ""), c("Max", "Min", "Mean", "Background")) && identical(v$x$data[[2]]$fill, "tonexty") &&
+        !grepl("[0-9]\\.[0-9]{12,}", js) && nchar(js) < 200000 &&
+        identical(w$x$layout$dragmode, "pan") && isTRUE(w$x$config$scrollZoom) && isFALSE(w$x$config$doubleClick) && grepl("touchstart", w$jsHooks$render[[1]]$code, fixed = TRUE)
+})
+# The zoom behaviour runs in the browser, so it is checked in headless Chrome when one is available.
+chrome22 <- isTRUE(tryCatch(nzchar(chromote::find_chrome()), error = function(e) FALSE))
+if (chrome22) {
+    # The plot sits on a page taller than the window, so the touch checks can tell a pan of the plot from a scroll of the page.
+    html22 <- file.path(tempdir(), "cloudcal_plotly_check.html")
+    w22 <- plot22(); w22$width <- 1100; w22$height <- 560
+    htmltools::save_html(htmltools::tagList(htmltools::tags$meta(name = "viewport", content = "width=device-width, initial-scale=1"), w22, htmltools::tags$div(style = "height:2000px")), html22, libdir = "lib22")
+    browser22 <- function(){
+        b <- chromote::ChromoteSession$new(width = 1150, height = 700); on.exit(b$close(), add = TRUE)
+        b$Page$navigate(paste0("file://", html22)); b$Page$loadEventFired()
+        settle <- "new Promise(function(res){ var n = 0, check = function(){ var gd = document.querySelector('.js-plotly-plot'); if (gd && gd._fullLayout && (gd.layout.annotations || []).length && !gd._spectrumBusy && !gd._spectrumGesture) res(true); else if (n++ < 200) setTimeout(check, 25); else res(false); }; setTimeout(check, 100); })"
+        b$Runtime$evaluate(settle, awaitPromise = TRUE)
+        value <- function(js) b$Runtime$evaluate(js, returnByValue = TRUE)$result$value
+        state <- function() jsonlite::fromJSON(value("(function(){ var gd = document.querySelector('.js-plotly-plot'), L = gd._fullLayout; return JSON.stringify({x: L.xaxis.range, y: L.yaxis.range, labels: gd.layout.annotations.map(function(a){ return a.text; }), shown: gd.data.filter(function(t){ return t.yaxis === 'y2'; }).map(function(t){ return t.visible !== false; }), hover: document.querySelectorAll('.hoverlayer .hovertext').length, scroll: window.scrollY, zoom: window.visualViewport ? window.visualViewport.scale : 1}); })()"))
+        relayout <- function(js){ b$Runtime$evaluate(paste0("Plotly.relayout(document.querySelector('.js-plotly-plot'), ", js, ")"), awaitPromise = TRUE); b$Runtime$evaluate(settle, awaitPromise = TRUE) }
+        full <- state(); relayout("{'xaxis.range': [11, 13.5]}"); zoom <- state(); relayout("{'xaxis.autorange': true}"); reset <- state()
+        # Real mouse input: a drag, wheel ticks, a trackpad pinch (wheel with Ctrl) and a double-click, at the centre of the spectrum panel.
+        box <- jsonlite::fromJSON(value("(function(){ var gd = document.querySelector('.js-plotly-plot'), L = gd._fullLayout, r = gd.getBoundingClientRect(); return JSON.stringify({x0: r.left + L.xaxis._offset, w: L.xaxis._length, y0: r.top + L.yaxis._offset, h: L.yaxis._length}); })()"))
+        cx <- box$x0 + box$w / 2; cy <- box$y0 + box$h / 2
+        mouse <- function(type, x, y, ...) b$Input$dispatchMouseEvent(type = type, x = x, y = y, ...)
+        after <- function(){ Sys.sleep(0.7); b$Runtime$evaluate(settle, awaitPromise = TRUE); state() }
+        mouse("mousePressed", cx, cy, button = "left", buttons = 1, clickCount = 1)
+        for (k in 1:10) mouse("mouseMoved", cx - 25 * k, cy, button = "left", buttons = 1)
+        mouse("mouseReleased", cx - 250, cy, button = "left", clickCount = 1); panned <- after()
+        for (k in 1:4) mouse("mouseWheel", cx, cy, deltaX = 0, deltaY = -120); scrolled <- after()
+        for (k in 1:6) mouse("mouseWheel", cx, cy, deltaX = 0, deltaY = -40, modifiers = 2); pinched <- after()
+        mouse("mousePressed", cx, cy, button = "left", buttons = 1, clickCount = 1); mouse("mouseReleased", cx, cy, button = "left", clickCount = 1)
+        mouse("mousePressed", cx, cy, button = "left", buttons = 1, clickCount = 2); mouse("mouseReleased", cx, cy, button = "left", clickCount = 2); doubled <- after()
+        # Touch input on the same plot: a one-finger drag sideways and one upwards, a two-finger spread, a tap on spectrum A at 20 keV and a double tap.
+        b$Emulation$setTouchEmulationEnabled(enabled = TRUE, maxTouchPoints = 5)
+        touch <- function(type, pts) b$Input$dispatchTouchEvent(type = type, touchPoints = lapply(seq_along(pts), function(i) list(x = pts[[i]][1], y = pts[[i]][2], id = i - 1)))
+        drag <- function(from, to){ touch("touchStart", list(from)); for (k in 1:12) { touch("touchMove", list(from + (to - from) * k / 12)); Sys.sleep(0.016) }; touch("touchEnd", list()); after() }
+        tap <- function(p){ touch("touchStart", list(p)); touch("touchEnd", list()) }
+        centre <- c(cx, cy)
+        tpanned <- drag(centre, centre - c(250, 0))
+        tlifted <- drag(centre, centre - c(0, 150))
+        touch("touchStart", list(centre - c(50, 0), centre + c(50, 0)))
+        for (k in 1:12) { touch("touchMove", list(centre - c(50 + 100 * k / 12, 0), centre + c(50 + 100 * k / 12, 0))); Sys.sleep(0.016) }
+        touch("touchEnd", list()); tspread <- after()
+        tap(centre); Sys.sleep(0.08); tap(centre); tdouble <- after()
+        on_curve <- jsonlite::fromJSON(value("(function(){ var gd = document.querySelector('.js-plotly-plot'), L = gd._fullLayout, r = gd.getBoundingClientRect(), t = gd.data[0], i = t.x.findIndex(function(v){ return v >= 20; }); return JSON.stringify([r.left + L.xaxis._offset + L.xaxis.d2p(t.x[i]), r.top + L.yaxis._offset + L.yaxis.d2p(t.y[i]) + 5]); })()"))
+        Sys.sleep(0.5); tap(on_curve); ttap <- after()
+        list(full = full, zoom = zoom, reset = reset, panned = panned, scrolled = scrolled, pinched = pinched, doubled = doubled,
+            tpanned = tpanned, tlifted = tlifted, tspread = tspread, tdouble = tdouble, ttap = ttap)
+    }
+    sec22 <- tryCatch(browser22(), error = function(e) list(error = conditionMessage(e)))
+    if (!is.null(sec22$error)) message("    browser error: ", sec22$error)
+    check("in a browser, a plotly zoom refits the y axis to the window, labels follow it (strongest line and edges in view, curves without an edge hidden), and a reset restores the full view", {
+        f <- sec22$full; z <- sec22$zoom; r <- sec22$reset
+        all(c("Fe K", "Sr K", "As K", "Pb L", "Fe K edge", "Pb L3 edge") %in% f$labels) &&
+            all(c("As K", "Pb L", "As K edge", "Pb L3 edge") %in% z$labels) && !any(c("Fe K", "Sr K", "Fe K edge", "Sr K edge") %in% z$labels) &&
+            z$y[1] == 0 && z$y[2] < 0.4 * f$y[2] && sum(z$shown) == 2 && all(f$shown) &&
+            isTRUE(all.equal(r$y, f$y, tolerance = 1e-3)) && setequal(r$labels, f$labels) && all(r$shown)
+    })
+    check("in a browser, dragging pans the plotly plot without refitting y, scrolling and a trackpad pinch zoom around the cursor and refit y, and a double-click returns to the full spectrum", {
+        f <- sec22$full; pn <- sec22$panned; sc <- sec22$scrolled; pi <- sec22$pinched; db <- sec22$doubled
+        width <- function(v) diff(v$x)
+        isTRUE(all.equal(width(pn), width(f), tolerance = 1e-6)) && pn$x[1] > f$x[1] + 1 && isTRUE(all.equal(pn$y, f$y, tolerance = 1e-6)) &&
+            width(sc) < width(pn) && sc$y[1] == 0 && sc$y[2] < f$y[2] && width(pi) < width(sc) &&
+            isTRUE(all.equal(db$x, f$x, tolerance = 1e-3)) && isTRUE(all.equal(db$y, f$y, tolerance = 1e-3))
+    })
+    check("on a touch screen, one finger pans the plotly plot (sideways and up, without scrolling the page), two fingers spread to zoom in and refit y, a double tap returns to the full spectrum, and a tap on a spectrum shows its readout", {
+        f <- sec22$full; tp <- sec22$tpanned; tl <- sec22$tlifted; ts <- sec22$tspread; td <- sec22$tdouble; tt <- sec22$ttap
+        width <- function(v) diff(v$x)
+        isTRUE(all.equal(width(tp), width(f), tolerance = 1e-6)) && tp$x[1] > f$x[1] + 1 && isTRUE(all.equal(tp$y, f$y, tolerance = 1e-6)) &&
+            isTRUE(all.equal(tl$x, tp$x, tolerance = 1e-6)) && tl$y[1] < -1 && tl$scroll == 0 &&
+            width(ts) < 0.5 * width(tl) && ts$y[1] == 0 && ts$zoom == 1 &&
+            isTRUE(all.equal(td$x, f$x, tolerance = 1e-3)) && isTRUE(all.equal(td$y, f$y, tolerance = 1e-3)) &&
+            tt$hover > 0 && isTRUE(all.equal(tt$x, f$x, tolerance = 1e-3)) && tt$scroll == 0
+    })
+} else message("  [SKIP] plotly browser check: no Chrome for chromote")
+sec22s <- new.env()
+try(testServer(app, {
+    session$setInputs(filetype = "RData", energynudge = 0, file1 = file19(full19_file), normspectra = 1, compressplot = "25 eV", comptonminspectra = 10, comptonmaxspectra = 10.2,
+        compton_type = "Raw", deconvolutespectra = "Raw", showlegend = FALSE, variancespectrum = FALSE, spectrumlines_k = c("Fe", "Sr"), spectrumlines_l = "Pb",
+        spectrumedges = FALSE, autoscaley = TRUE, spectrumengine = "plotly")
+    session$elapse(400)
+    renders22 <- function(){ v <- tryCatch(as.character(output$distPlotly), error = function(e) ""); nchar(v) > 1000 && grepl("scattergl|scatter", v) }
+    sec22s$lines <- renders22()
+    session$setInputs(spectrumedges = TRUE); session$elapse(400); sec22s$edges <- renders22() && !is.null(spectrumPlotlyInput()$x$layout$yaxis2)
+    session$setInputs(variancespectrum = TRUE); session$elapse(400); sec22s$variance <- renders22() && identical(spectrumPlotlyInput()$x$data[[1]]$name, "Max")
+    session$setInputs(variancespectrum = FALSE, showlegend = TRUE); session$elapse(400); sec22s$legend <- renders22() && isTRUE(spectrumPlotlyInput()$x$layout$showlegend)
+}), silent = TRUE)
+check("the Spectrum page renders the plotly engine in the app for lines, absorption edges, variance and legend, with ggplot still the default engine", {
+    ui22 <- htmltools::renderTags(htmltools::tagList(suppressWarnings(source("ui.R")$value)))$html
+    isTRUE(sec22s$lines) && isTRUE(sec22s$edges) && isTRUE(sec22s$variance) && isTRUE(sec22s$legend) &&
+        grepl('<option value="ggplot" selected>', ui22, fixed = TRUE) && grepl('id="distPlotly"', ui22, fixed = TRUE)
+})
 
 n_fail <- sum(!unlist(results))
 message(sprintf("\n== %d/%d checks passed ==", sum(unlist(results)), length(results)))

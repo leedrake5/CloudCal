@@ -62,12 +62,18 @@ fileInput('calfileinput', 'Load Cal File', accept=".quant", multiple=FALSE)
 mainPanel(
 tabsetPanel(
 tabPanel("Spectrum",
-plotOutput("distPlot", height = 500,
-dblclick = "plot1_dblclick",
-brush = brushOpts(
-id = "plot1_brush",
-resetOnNew = TRUE
-)),
+# Only the chosen engine's plot is shown, and Shiny renders only visible outputs.
+conditionalPanel("input.spectrumengine != 'plotly'",
+    plotOutput("distPlot", height = 500,
+    dblclick = "plot1_dblclick",
+    brush = brushOpts(
+    id = "plot1_brush",
+    resetOnNew = TRUE
+    ))),
+conditionalPanel("input.spectrumengine == 'plotly'",
+    plotly::plotlyOutput("distPlotly", height = 500),
+    helpText("Drag to pan, scroll or pinch to zoom, double-click or double-tap for the full spectrum, and tap a spectrum to read it. Box zoom is in the toolbar above the plot.")),
+selectInput("spectrumengine", "Plot Engine", choices = c("ggplot" = "ggplot", "plotly (interactive)" = "plotly"), selected = "ggplot", width = "220px"),
 tags$hr(),
 
 splitLayout(cellWidths = c("50%", "50%"),
@@ -95,7 +101,8 @@ splitLayout(cellWidths = c("50%", "50%"),
     column(width=12, uiOutput("manual_evch_ui")),
     column(width=12, uiOutput("manual_offset_ui"))
 ),
-actionButton("cropspectra", "Zoom"),
+# plotly pans and zooms in the browser (drag to pan, scroll or pinch to zoom, double-click or double-tap for the full spectrum), so the Zoom button is for ggplot only.
+conditionalPanel("input.spectrumengine != 'plotly'", actionButton("cropspectra", "Zoom")),
 checkboxInput('autoscaley', "Auto-scale Y to zoom window", value=TRUE),
 downloadButton('downloadPlot', "Plot"),
 checkboxInput('showlegend', "Show Legend", value=FALSE),

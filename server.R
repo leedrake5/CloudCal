@@ -1842,12 +1842,31 @@ shinyServer(function(input, output, session) {
             
             
             output$distPlot <- renderPlot({
-                
+
                 plotInput()
-                
-                
+
+
             })
-            
+
+            # The interactive engine: the ggplot plot's content drawn by plotly in the browser (spectrumPlotly), opening at any ggplot zoom. Its view resets only when the units or the spectra change, so picking elements or toggling edges keeps the viewer's zoom.
+            spectrumPlotlyInput <- reactive({
+                req(!is.null(input$showlegend), !is.null(input$variancespectrum))
+                variance <- isTRUE(input$variancespectrum) && !isTRUE(input$showlegend)
+                data <- spectraPlotData()
+                spectrumPlotly(data=data, summary=if(variance) spectraSummary(), variance=variance, legend=isTRUE(input$showlegend), ylab=yLabel(),
+                    markers=spectrumLineMarkersSelected(), slots=spectrumLineSlots(),
+                    edges=if(isTRUE(input$spectrumedges)) list(K=input$spectrumlines_k, L=input$spectrumlines_l, M=input$spectrumlines_m),
+                    combo=if(identical(input$deconvolutespectra, "Combo")) comboBaselineLine(),
+                    # A ggplot zoom leaves room below zero for its mirrored absorption curves; plotly draws them in their own panel, so that room is dropped.
+                    xlim=ranges$x, ylim=if(isTRUE(input$spectrumedges) && length(ranges$y) == 2) c(max(0, min(ranges$y)), max(ranges$y)) else ranges$y,
+                    autoscale=isTRUE(input$autoscaley),
+                    revision=paste(yLabel(), input$deconvolutespectra, variance, paste(sort(unique(as.character(data$Spectrum))), collapse="|")))
+            })
+
+            output$distPlotly <- plotly::renderPlotly({
+                spectrumPlotlyInput()
+            })
+
             # Zoom to the current brush when the Zoom button is clicked, or reset the zoom if there is none. The brush arrives as 0..1 panel fractions, so it is mapped onto the built plot's actual panel range (panel_ranges with pre_expanded=TRUE) rather than the data range, because the element-line segments and baseline layer extend the y panel beyond the CPS range.
             observeEvent(input$cropspectra, {
                 brush <- input$plot1_brush

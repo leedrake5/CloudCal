@@ -22,7 +22,7 @@ get_os <- function(){
 
 tryCatch(options(java.parameters = c("-XX:+UseConcMarkSweepGC", "-Xmx81920m")), error=function(e) NULL)
 
-list.of.packages <- c("backports", "mgsub", "pbapply", "reshape2", "TTR", "dplyr", "ggtern",  "shiny", "rhandsontable", "random", "DT", "shinythemes", "broom", "shinyjs", "gridExtra", "dtplyr", "formattable", "XML", "corrplot", "scales", "rmarkdown", "markdown",  "httpuv", "stringi", "reticulate", "devtools", "randomForest", "caret", "data.table", "mvtnorm", "DescTools",  "doSNOW", "doParallel", "baseline",  "pls", "prospectr", "stringi", "ggplot2", "compiler", "itertools", "foreach", "grid", "nnet", "neuralnet", "xgboost", "reshape", "magrittr", "reactlog", "Metrics", "strip", "bartMachine", "arm", "brnn", "kernlab", "rBayesianOptimization", "magrittr", "smooth", "smoother", "ggrepel", "tibble", "purrr", "remotes", "tidyverse", "tools", "shinycssloaders", "openxlsx", "itraxR", "pbmcapply")
+list.of.packages <- c("backports", "mgsub", "pbapply", "reshape2", "TTR", "dplyr", "ggtern",  "shiny", "rhandsontable", "random", "DT", "shinythemes", "broom", "shinyjs", "gridExtra", "dtplyr", "formattable", "XML", "corrplot", "scales", "rmarkdown", "markdown",  "httpuv", "stringi", "reticulate", "devtools", "randomForest", "caret", "data.table", "mvtnorm", "DescTools",  "doSNOW", "doParallel", "baseline",  "pls", "prospectr", "stringi", "ggplot2", "compiler", "itertools", "foreach", "grid", "nnet", "neuralnet", "xgboost", "reshape", "magrittr", "reactlog", "Metrics", "strip", "bartMachine", "arm", "brnn", "kernlab", "rBayesianOptimization", "magrittr", "smooth", "smoother", "ggrepel", "plotly", "tibble", "purrr", "remotes", "tidyverse", "tools", "shinycssloaders", "openxlsx", "itraxR", "pbmcapply")
 # Install one package, falling back to its CRAN GitHub mirror (cran/<pkg>) when CRAN cannot provide it; install.packages only warns when a package is unavailable, so success is judged by whether it is installed afterwards.
 install_one <- function(pkg, type) {
     if (pkg %in% rownames(installed.packages())) return(invisible(TRUE))
@@ -849,19 +849,30 @@ spectrumLineColour <- function(elements, slots=NULL){
     colour
 }
 
-# ggplot layers for the markers inside xlim, or NULL when none are: a dashed line per emission line, scaled within each element's series so its strongest line reaches top and coloured by the element's slot in slots (grey without one), plus a dot at each series' label line and a boxed ink label such as "Fe K", tinted with the element's colour. The labels are the last layer, so they sit in front of the spectra and the other markers.
-spectrumLineLayers <- function(markers, top, slots=NULL, xlim=NULL){
-    if(!is.data.frame(markers) || nrow(markers) == 0 || !isTRUE(is.finite(top) && top > 0)) return(NULL)
+# What both plot engines draw for the markers inside xlim, or NULL when none are: each line's Fraction of its element's series (the strongest line is 1), its element's Colour from slots (grey without one), and one label per series, at its principal line or, when that is out of view, its strongest line.
+spectrumLineData <- function(markers, slots=NULL, xlim=NULL){
+    if(!is.data.frame(markers) || nrow(markers) == 0) return(NULL)
     if(length(xlim) == 2 && all(is.finite(xlim))) markers <- markers[markers$Energy >= min(xlim) & markers$Energy <= max(xlim), , drop=FALSE]
     if(nrow(markers) == 0) return(NULL)
     group <- paste(markers$Element, markers$Series)
-    markers$Height <- markers$Weight / ave(markers$Weight, group, FUN=max) * top
+    markers$Fraction <- markers$Weight / ave(markers$Weight, group, FUN=max)
     markers$Colour <- spectrumLineColour(markers$Element, slots)
     labels <- do.call(rbind, lapply(split(markers, group), function(g){
         at <- which(g$Column == SPECTRUM_LINE_PRINCIPAL[[g$Series[1]]])
         g[if(length(at) > 0) at[1] else which.max(g$Weight), , drop=FALSE]
     }))
     labels$Label <- paste(labels$Element, labels$Series)
+    list(lines=markers, labels=labels)
+}
+
+# ggplot layers for the markers inside xlim, or NULL when none are: a dashed line per emission line, scaled within each element's series so its strongest line reaches top and coloured by the element's slot in slots (grey without one), plus a dot at each series' label line and a boxed ink label such as "Fe K", tinted with the element's colour. The labels are the last layer, so they sit in front of the spectra and the other markers.
+spectrumLineLayers <- function(markers, top, slots=NULL, xlim=NULL){
+    if(!isTRUE(is.finite(top) && top > 0)) return(NULL)
+    d <- spectrumLineData(markers, slots, xlim)
+    if(is.null(d)) return(NULL)
+    markers <- d$lines; labels <- d$labels
+    markers$Height <- markers$Fraction * top
+    labels$Height <- labels$Fraction * top
     list(
         geom_segment(data=markers, aes(x=Energy, xend=Energy, y=0, yend=Height), colour=markers$Colour, linetype=2, inherit.aes=FALSE),
         geom_point(data=labels, aes(x=Energy, y=Height), shape=21, size=2.6, stroke=0.7, fill=labels$Colour, colour="white", inherit.aes=FALSE),
@@ -891,18 +902,17 @@ SPECTRUM_EDGES <- tryCatch({
 # Absorption curves reach this fraction of the visible height below zero.
 SPECTRUM_EDGE_DEPTH <- 0.3
 
-# ggplot layers for the absorption (f'' from lineLibrary$Absorption) of the picked elements inside xlim, mirrored below zero, or NULL when none is in view. Each element's curve is drawn on a log scale, from its smallest value in view at zero to its largest at depth below zero, so every edge shows as a step in proportion to its jump ratio: on a linear scale the large low-energy absorption flattens the edges above it. Curves are lightly filled and outlined in the element's colour, and an element with no edge in view is left out. Each edge in view of the series picked for the element gets a dot and a boxed label ("Fe K edge"); an element whose edges in view all belong to other series is labelled once at its deepest point ("Pb absorption"). picks is list(K=, L=, M=) of element symbols.
-spectrumEdgeLayers <- function(picks, depth, slots=NULL, xlim){
-    if(!isTRUE(is.finite(depth) && depth > 0) || length(xlim) != 2 || !all(is.finite(xlim))) return(NULL)
+# What both plot engines draw for the absorption (f'' from lineLibrary$Absorption) of the picked elements inside xlim, or NULL when none is in view. Each element's curve is put on a log scale as Level, from 0 at its smallest value in view to 1 at its largest, so every edge shows as a step in proportion to its jump ratio: on a linear scale the large low-energy absorption flattens the edges above it. An element with no edge in view is left out, as its curve would be a featureless slope. Marks sit at each edge in view of the series picked for the element ("Fe K edge"); an element whose edges in view all belong to other series gets one mark at its highest point ("Pb absorption"). picks is list(K=, L=, M=) of element symbols.
+spectrumEdgeData <- function(picks, slots=NULL, xlim){
+    if(length(xlim) != 2 || !all(is.finite(xlim))) return(NULL)
     lo <- min(xlim); hi <- max(xlim)
     elements <- intersect(unique(as.character(unlist(picks, use.names=FALSE))), names(lineLibrary$Absorption))
-    layers <- list(); marks <- list()
+    curves <- list(); marks <- list()
     for(el in elements){
         a <- lineLibrary$Absorption[[el]]
         a <- a[is.finite(a$Energy) & is.finite(a$f..) & a$f.. > 0, c("Energy", "f..")]
         a <- a[order(a$Energy), , drop=FALSE]
         if(nrow(a) < 2 || hi < a$Energy[1] || lo > a$Energy[nrow(a)]) next
-        # Without an edge in view the curve is a featureless slope, so it is left out.
         if(nrow(SPECTRUM_EDGES) > 0 && !any(SPECTRUM_EDGES$Element == el & SPECTRUM_EDGES$Energy >= lo & SPECTRUM_EDGES$Energy <= hi)) next
         # log f'' at any energy; the tables list an edge's energy twice (below and above the jump), which approx() would warn about on every draw.
         log_f <- function(energy) suppressWarnings(stats::approx(a$Energy, log(a$f..), xout=energy, rule=2)$y)
@@ -911,24 +921,36 @@ spectrumEdgeLayers <- function(picks, depth, slots=NULL, xlim){
         curve <- data.frame(Energy=c(lo, a$Energy[inside], hi), LogF=c(log_f(lo), log(a$f..[inside]), log_f(hi)))
         span <- diff(range(curve$LogF))
         if(!isTRUE(span > 0)) next
-        to_depth <- function(log_value) -depth * (log_value - min(curve$LogF)) / span
-        curve$Absorption <- to_depth(curve$LogF)
-        colour <- spectrumLineColour(el, slots)
-        layers <- c(layers, list(
-            geom_ribbon(data=curve, aes(x=Energy, ymin=Absorption, ymax=0), fill=colour, alpha=0.15, inherit.aes=FALSE),
-            geom_line(data=curve, aes(x=Energy, y=Absorption), colour=colour, linewidth=0.4, inherit.aes=FALSE)))
+        to_level <- function(log_value) (log_value - min(curve$LogF)) / span
+        curve$Level <- to_level(curve$LogF)
+        curve$Element <- el
+        curve$Colour <- spectrumLineColour(el, slots)
+        curves[[el]] <- curve
         shells <- unique(unlist(SPECTRUM_EDGE_SHELLS[names(picks)[vapply(picks, function(p) el %in% p, logical(1))]], use.names=FALSE))
         edge <- SPECTRUM_EDGES[SPECTRUM_EDGES$Element == el & SPECTRUM_EDGES$Shell %in% shells & SPECTRUM_EDGES$Energy >= lo & SPECTRUM_EDGES$Energy <= hi, , drop=FALSE]
-        mark <- if(nrow(edge) > 0){
-            data.frame(Energy=edge$Energy, Absorption=to_depth(log_f(edge$Energy)), Label=paste(el, edge$Shell, "edge"), Colour=colour, stringsAsFactors=FALSE)
+        marks[[length(marks) + 1]] <- if(nrow(edge) > 0){
+            data.frame(Energy=edge$Energy, Level=to_level(log_f(edge$Energy)), Label=paste(el, edge$Shell, "edge"), Colour=curve$Colour[1], Element=el, Edge=TRUE, stringsAsFactors=FALSE)
         } else {
-            deepest <- curve[which.min(curve$Absorption), , drop=FALSE]
-            data.frame(Energy=deepest$Energy, Absorption=deepest$Absorption, Label=paste(el, "absorption"), Colour=colour, stringsAsFactors=FALSE)
+            highest <- curve[which.max(curve$Level), , drop=FALSE]
+            data.frame(Energy=highest$Energy, Level=highest$Level, Label=paste(el, "absorption"), Colour=curve$Colour[1], Element=el, Edge=FALSE, stringsAsFactors=FALSE)
         }
-        marks[[length(marks) + 1]] <- mark
     }
-    if(length(layers) == 0) return(NULL)
-    marks <- do.call(rbind, marks)
+    if(length(curves) == 0) return(NULL)
+    list(curves=curves, marks=do.call(rbind, marks))
+}
+
+# ggplot layers for spectrumEdgeData() mirrored below zero, each curve reaching depth at its largest value in view, or NULL when nothing is in view: lightly filled and outlined in the element's colour, with a dot and a boxed label at each mark.
+spectrumEdgeLayers <- function(picks, depth, slots=NULL, xlim){
+    if(!isTRUE(is.finite(depth) && depth > 0)) return(NULL)
+    d <- spectrumEdgeData(picks, slots, xlim)
+    if(is.null(d)) return(NULL)
+    layers <- unlist(lapply(d$curves, function(curve){
+        curve$Absorption <- -depth * curve$Level
+        list(geom_ribbon(data=curve, aes(x=Energy, ymin=Absorption, ymax=0), fill=curve$Colour[1], alpha=0.15, inherit.aes=FALSE),
+             geom_line(data=curve, aes(x=Energy, y=Absorption), colour=curve$Colour[1], linewidth=0.4, inherit.aes=FALSE))
+    }), recursive=FALSE, use.names=FALSE)
+    marks <- d$marks
+    marks$Absorption <- -depth * marks$Level
     c(layers, list(
         geom_point(data=marks, aes(x=Energy, y=Absorption), shape=21, size=2.2, stroke=0.6, fill=marks$Colour, colour="white", inherit.aes=FALSE),
         ggrepel::geom_label_repel(data=marks, aes(x=Energy, y=Absorption, label=Label), colour="#0b0b0b", fill=spectrumLineTint(marks$Colour), size=3.6,
@@ -936,6 +958,268 @@ spectrumEdgeLayers <- function(picks, depth, slots=NULL, xlim){
             max.overlaps=Inf, seed=1, inherit.aes=FALSE)))
 }
 
+
+# Interactive Spectrum plot (plotly) ------------------------------------------
+# JSON for the plotly Spectrum widget. plotly's own serializer writes every number at full double precision (0.025 as 0.025000000000000001), which doubled the page; 7 significant digits keep the rounded energies and counts exactly.
+plotlyJSON <- function(x, ...) jsonlite::toJSON(x, digits=7, use_signif=TRUE, auto_unbox=TRUE, force=TRUE, null="null", na="null", time_format="%Y-%m-%d %H:%M:%OS6", ...)
+
+# An opaque or translucent plotly colour from a hex colour.
+plotlyColour <- function(colour, alpha=1){
+    v <- grDevices::col2rgb(colour)
+    sprintf("rgba(%d,%d,%d,%s)", v[1, ], v[2, ], v[3, ], format(alpha))
+}
+
+# The browser side of the plotly Spectrum plot, rerun after every zoom, pan or reset so the plot keeps the ggplot engine's behaviour for its current window. Dragging pans, scrolling or pinching zooms around the cursor, and a double-click (or double tap) returns to the full spectrum, as in the ggplot engine.
+# - With Auto-scale Y on, the spectra's y axis refits to the spectra inside the window whenever the zoom changes (the window's width changes, or a reset), but not when a drag only moves the window, so the plot can be panned up and down as well as sideways. Only the spectrum traces count (indices in opts.spectra); the absorption panel keeps its own axis.
+# - Each element series is labelled at its principal line when that is in view, otherwise at its strongest line in view (opts.lineGroups).
+# - As in the ggplot engine, an element's absorption curve shows only while one of its edges (any shell) is in view. Each edge in view of its picked series is labelled; an element whose edges in view all belong to other series is labelled once at its highest point as "<El> absorption" (opts.edgeGroups).
+# - Labels sit in rows with a leader to their line. Each label is sized from its text and the plot's width in pixels, and takes the first row it fits in, so labels never overlap.
+# - Touch screens: touches that start on a plot panel are handled here, since plotly.js has no pinch and its own touch drag swallows taps. One finger pans; two fingers zoom around their midpoint and pan as they move (with Auto-scale Y the y axis follows the window as it zooms); a tap shows the hover readout; a double tap returns to the full spectrum. The page doesn't scroll or zoom under those touches, while touches on the margins still scroll the page and the axes, legend and toolbar keep plotly's own touch handling. Labels update when the fingers lift. In the absorption panel, touch moves only the energy axis, as the mouse does.
+# The handlers are bound once per plot and read the latest options, since Shiny redraws reuse the element.
+SPECTRUM_PLOTLY_JS <- paste(c(
+    "function(el, x, opts) {",
+    "  el._spectrumOpts = opts;",
+    "  var ink = '#0b0b0b';",
+    "  function arr(v) { return (v === null || v === undefined) ? [] : [].concat(v); }",
+    "  function rows(items, perPx, charPx) {",
+    "    var order = items.map(function(v, i) { return i; }).sort(function(a, b) { return items[a].x - items[b].x; });",
+    "    var ends = [], out = new Array(items.length);",
+    "    order.forEach(function(i) {",
+    "      var half = (items[i].text.length * charPx + 14) * perPx / 2, from = items[i].x - half, to = items[i].x + half, r = -1;",
+    "      for (var k = 0; k < ends.length; k++) if (from >= ends[k]) { r = k; break; }",
+    "      if (r < 0) { ends.push(to); r = ends.length - 1; } else ends[r] = to;",
+    "      out[i] = r;",
+    "    });",
+    "    return out;",
+    "  }",
+    "  function fitY(o, x0, x1) {",
+    "    var lo = Infinity, hi = -Infinity;",
+    "    arr(o.spectra).forEach(function(k) {",
+    "      var t = el.data[k];",
+    "      if (!t || !t.x || !t.y) return;",
+    "      for (var i = 0; i < t.x.length; i++) {",
+    "        var xv = t.x[i], yv = t.y[i];",
+    "        if (xv >= x0 && xv <= x1 && isFinite(yv)) { if (yv < lo) lo = yv; if (yv > hi) hi = yv; }",
+    "      }",
+    "    });",
+    "    if (!isFinite(lo) || !isFinite(hi)) return null;",
+    "    lo = Math.min(0, lo);",
+    "    var span = hi - lo; if (!(span > 0)) span = Math.abs(hi) || 1;",
+    "    return [lo, hi + 0.05 * span];",
+    "  }",
+    "  function labels(o, x0, x1) {",
+    "    var perPx = (x1 - x0) / Math.max(1, el._fullLayout.xaxis._length), ann = [], picks = [], marks = [], shown = [], traces = [];",
+    "    arr(o.lineGroups).forEach(function(g) {",
+    "      var xs = arr(g.x), fs = arr(g.f), best = -1;",
+    "      for (var i = 0; i < xs.length; i++) {",
+    "        if (xs[i] < x0 || xs[i] > x1) continue;",
+    "        if (g.principal !== null && xs[i] === g.principal) { best = i; break; }",
+    "        if (best < 0 || fs[i] > fs[best]) best = i;",
+    "      }",
+    "      if (best >= 0) picks.push({x: xs[best], y: fs[best], text: g.label, tint: g.tint});",
+    "    });",
+    "    var r = rows(picks, perPx, 7.4), rowTop = 26 / Math.max(1, el._fullLayout.yaxis._length);",
+    "    picks.forEach(function(p, i) {",
+    "      ann.push({x: p.x, y: p.y, xref: 'x', yref: 'y domain', ax: p.x, ay: 0.975 - rowTop * r[i], axref: 'x', ayref: 'y domain', text: p.text,",
+    "        showarrow: true, arrowhead: 0, arrowwidth: 1, arrowcolor: o.grey, bgcolor: p.tint, bordercolor: ink, borderwidth: 1, borderpad: 3, font: {color: ink, size: 13}});",
+    "    });",
+    "    arr(o.edgeGroups).forEach(function(g) {",
+    "      var any = arr(g.any), visible = any.length === 0 || any.some(function(e) { return e >= x0 && e <= x1; });",
+    "      traces.push(g.trace); shown.push(visible);",
+    "      if (!visible) return;",
+    "      var mx = arr(g.x), my = arr(g.level), ml = arr(g.label), n = 0;",
+    "      for (var i = 0; i < mx.length; i++) if (mx[i] >= x0 && mx[i] <= x1) { marks.push({x: mx[i], y: my[i], text: ml[i], tint: g.tint}); n++; }",
+    "      if (n > 0) return;",
+    "      var t = el.data[g.trace], bx = null, by = -Infinity;",
+    "      if (!t) return;",
+    "      for (var k = 0; k < t.x.length; k++) if (t.x[k] >= x0 && t.x[k] <= x1 && t.y[k] > by) { by = t.y[k]; bx = t.x[k]; }",
+    "      if (bx !== null) marks.push({x: bx, y: by, text: g.element + ' absorption', tint: g.tint});",
+    "    });",
+    "    var r2 = rows(marks, perPx, 6.9), y2 = el._fullLayout.yaxis2, unit = y2 ? (y2.range[1] - y2.range[0]) / Math.max(1, y2._length) : 0, top2 = y2 ? y2.range[1] - 12 * unit : 0;",
+    "    marks.forEach(function(m, i) {",
+    "      ann.push({x: m.x, y: m.y, xref: 'x', yref: 'y2', ax: m.x, ay: top2 - 22 * unit * r2[i], axref: 'x', ayref: 'y2', text: m.text,",
+    "        showarrow: true, arrowhead: 0, arrowwidth: 1, arrowcolor: o.grey, bgcolor: m.tint, bordercolor: ink, borderwidth: 1, borderpad: 2, font: {color: ink, size: 12}});",
+    "    });",
+    "    return {annotations: ann, traces: traces, shown: shown};",
+    "  }",
+    "  function refresh(reset) {",
+    "    var o = el._spectrumOpts, xr = el._fullLayout.xaxis.range, x0 = Math.min(xr[0], xr[1]), x1 = Math.max(xr[0], xr[1]);",
+    "    var width = x1 - x0, last = el._spectrumWidth, zoomed = last !== undefined && Math.abs(width - last) > 1e-6 * Math.max(width, last);",
+    "    el._spectrumWidth = width;",
+    "    var fit = reset || zoomed;",
+    "    var l = labels(o, x0, x1), update = {annotations: l.annotations};",
+    "    if (fit && o.autoscale) { var y = fitY(o, x0, x1); if (y) update['yaxis.range'] = y; }",
+    "    el._spectrumBusy = true;",
+    "    var done = function() { el._spectrumBusy = false; };",
+    "    var call = l.traces.length > 0 ? Plotly.update(el, {visible: l.shown}, update, l.traces) : Plotly.relayout(el, update);",
+    "    call.then(done, done);",
+    "  }",
+    "  function home() {",
+    "    Plotly.Fx.unhover(el);",
+    "    Plotly.relayout(el, {'xaxis.autorange': true, 'yaxis.autorange': true});",
+    "  }",
+    "  if (!el._spectrumBound) {",
+    "    el._spectrumBound = true;",
+    "    el.classList.add('spectrum-touch');",
+    "    if (!document.getElementById('spectrum-touch-style')) {",
+    "      var css = document.createElement('style');",
+    "      css.id = 'spectrum-touch-style';",
+    "      css.textContent = '.spectrum-touch .nsewdrag { touch-action: none; }';",
+    "      document.head.appendChild(css);",
+    "    }",
+    "    el.on('plotly_relayout', function(ev) {",
+    "      if (el._spectrumBusy || el._spectrumGesture || !ev) return;",
+    "      var reset = ev['xaxis.autorange'] === true || ev['yaxis.autorange'] === true;",
+    "      var moved = reset || Object.keys(ev).some(function(k) { return k.indexOf('xaxis.range') === 0; });",
+    "      if (moved) refresh(reset);",
+    "    });",
+    "    el.on('plotly_doubleclick', home);",
+    "    var g = null, frame = null, pending = null, lastTap = null;",
+    "    function local(t) { var b = el.getBoundingClientRect(); return [t.clientX - b.left, t.clientY - b.top]; }",
+    "    function panelAt(p) { var a = el._fullLayout.yaxis2; return a && p[1] >= a._offset && p[1] <= a._offset + a._length ? 'xy2' : 'xy'; }",
+    "    function view() {",
+    "      var L = el._fullLayout;",
+    "      return {x: (pending ? pending['xaxis.range'] : L.xaxis.range).slice(), y: (pending && pending['yaxis.range'] ? pending['yaxis.range'] : L.yaxis.range).slice(),",
+    "        x0: L.xaxis._offset, lx: Math.max(1, L.xaxis._length), y0: L.yaxis._offset, ly: Math.max(1, L.yaxis._length)};",
+    "    }",
+    "    function schedule(xr, yr) {",
+    "      pending = {'xaxis.range': xr};",
+    "      if (yr) pending['yaxis.range'] = yr;",
+    "      if (frame) return;",
+    "      frame = requestAnimationFrame(function() { frame = null; var u = pending; pending = null; if (u) el._spectrumLast = Plotly.relayout(el, u); });",
+    "    }",
+    "    function begin(touches) {",
+    "      var p = local(touches[0]);",
+    "      if (!g) g = {panel: panelAt(p), moved: false};",
+    "      g.v = view();",
+    "      if (touches.length === 1) { g.mode = 'pan'; g.start = p; return; }",
+    "      var c = local(touches[1]);",
+    "      g.mode = 'pinch'; g.moved = true;",
+    "      g.mid = [(p[0] + c[0]) / 2, (p[1] + c[1]) / 2];",
+    "      g.dist = Math.max(1, Math.hypot(p[0] - c[0], p[1] - c[1]));",
+    "    }",
+    "    el.addEventListener('touchstart', function(e) {",
+    "      if (!g) {",
+    "        var t = e.target;",
+    "        if (e.touches.length !== e.changedTouches.length || !(t && t.closest && t.closest('.nsewdrag'))) return;",
+    "        el._spectrumGesture = true;",
+    "        Plotly.Fx.unhover(el);",
+    "      }",
+    "      e.preventDefault(); e.stopPropagation();",
+    "      begin(e.touches);",
+    "    }, {capture: true, passive: false});",
+    "    el.addEventListener('touchmove', function(e) {",
+    "      if (!g) return;",
+    "      e.preventDefault(); e.stopPropagation();",
+    "      var t = e.touches, v = g.v, w = v.x[1] - v.x[0], h = v.y[1] - v.y[0], xy = g.panel === 'xy';",
+    "      if (g.mode === 'pan' && t.length === 1) {",
+    "        var q = local(t[0]), dx = q[0] - g.start[0], dy = q[1] - g.start[1];",
+    "        if (!g.moved && Math.hypot(dx, dy) < 6) return;",
+    "        g.moved = true;",
+    "        var sx = dx * w / v.lx, sy = dy * h / v.ly;",
+    "        schedule([v.x[0] - sx, v.x[1] - sx], xy ? [v.y[0] + sy, v.y[1] + sy] : null);",
+    "      } else if (g.mode === 'pinch' && t.length > 1) {",
+    "        var a = local(t[0]), c = local(t[1]), mid = [(a[0] + c[0]) / 2, (a[1] + c[1]) / 2];",
+    "        var k = g.dist / Math.max(1, Math.hypot(a[0] - c[0], a[1] - c[1]));",
+    "        var xa = v.x[0] + (g.mid[0] - v.x0) / v.lx * w - (mid[0] - v.x0) / v.lx * w * k, xr = [xa, xa + w * k], yr = null;",
+    "        if (xy && el._spectrumOpts.autoscale) yr = fitY(el._spectrumOpts, xr[0], xr[1]);",
+    "        else if (xy) { var yb = v.y[1] - (g.mid[1] - v.y0) / v.ly * h + (mid[1] - v.y0) / v.ly * h * k; yr = [yb - h * k, yb]; }",
+    "        schedule(xr, yr);",
+    "      }",
+    "    }, {capture: true, passive: false});",
+    "    function end(e) {",
+    "      if (!g) return;",
+    "      e.preventDefault(); e.stopPropagation();",
+    "      if (e.type === 'touchend' && e.touches.length > 0) { begin(e.touches); return; }",
+    "      var done = g, p = local(e.changedTouches[0]);",
+    "      g = null;",
+    "      if (done.moved || e.type === 'touchcancel') {",
+    "        lastTap = null;",
+    "        var finish = function() { Promise.resolve(el._spectrumLast).then(function() { el._spectrumGesture = false; refresh(false); }); };",
+    "        if (frame) requestAnimationFrame(finish); else finish();",
+    "        return;",
+    "      }",
+    "      el._spectrumGesture = false;",
+    "      var now = Date.now(), L = el._fullLayout;",
+    "      if (lastTap && now - lastTap.t < (el._context.doubleClickDelay || 300) && Math.hypot(p[0] - lastTap.p[0], p[1] - lastTap.p[1]) < 30) { lastTap = null; home(); return; }",
+    "      lastTap = {t: now, p: p};",
+    "      var ya = done.panel === 'xy2' ? L.yaxis2 : L.yaxis;",
+    "      Plotly.Fx.hover(el, {xpx: p[0] - L.xaxis._offset, ypx: p[1] - ya._offset}, done.panel);",
+    "    }",
+    "    el.addEventListener('touchend', end, {capture: true, passive: false});",
+    "    el.addEventListener('touchcancel', end, {capture: true, passive: false});",
+    "  }",
+    "  refresh(false);",
+    "}"), collapse="\n")
+
+# A plotly version of the Spectrum plot with the ggplot engine's content: the spectra as lines in ggplot's colours (or in variance mode the min-max band and the dashed mean), the Combo background line, the picked element lines with boxed labels, and with edges (list(K=, L=, M=) of picked elements) their absorption in a panel under the spectra. Element lines are placed relative to the plot area, and the labels are rebuilt for each window in the browser (SPECTRUM_PLOTLY_JS), so both stay in view as it zooms. Zoom, pan and axis stretching run in the browser; xlim and ylim set the opening view, and revision keeps the viewer's zoom across redraws until it changes.
+# The figure is written as plotly.js lists and wrapped with as_widget(): plotly's trace-by-trace build took over a second for 200 spectra and copied single settings onto every point.
+spectrumPlotly <- function(data, summary=NULL, variance=FALSE, legend=FALSE, ylab="Counts per second", markers=NULL, slots=NULL, edges=NULL, combo=NULL, xlim=NULL, ylim=NULL, autoscale=TRUE, revision="spectrum"){
+    ink <- "#0b0b0b"; grid <- "#ebebeb"
+    spectra_x <- range(data$Energy, na.rm=TRUE)
+    traces <- list()
+    add <- function(trace) traces[[length(traces) + 1L]] <<- trace
+    if(isTRUE(variance) && is.data.frame(summary) && nrow(summary) > 0){
+        s <- summary[order(summary$Energy), , drop=FALSE]
+        band <- list(color="rgba(51,51,51,0.8)", width=0.6)
+        add(list(x=round(s$Energy, 4), y=signif(s$Max, 6), type="scatter", mode="lines", line=band, name="Max", showlegend=FALSE))
+        add(list(x=round(s$Energy, 4), y=signif(s$Min, 6), type="scatter", mode="lines", line=band, fill="tonexty", fillcolor="rgba(97,156,255,0.2)", name="Min", showlegend=FALSE))
+        add(list(x=round(s$Energy, 4), y=signif(s$Mean, 6), type="scatter", mode="lines", line=list(color=ink, width=1, dash="dash"), name="Mean", showlegend=FALSE))
+        y_values <- c(s$Min, s$Max)
+    } else {
+        d <- data[order(as.character(data$Spectrum), data$Energy), , drop=FALSE]
+        ids <- sort(unique(as.character(d$Spectrum)))
+        palette <- setNames(scales::hue_pal()(length(ids)), ids)
+        by_spectrum <- split(seq_len(nrow(d)), as.character(d$Spectrum))
+        for(id in ids){
+            rows <- by_spectrum[[id]]
+            add(list(x=round(d$Energy[rows], 4), y=signif(d$CPS[rows], 6), type="scattergl", mode="lines", line=list(color=palette[[id]], width=1.2), name=id, showlegend=isTRUE(legend)))
+        }
+        y_values <- d$CPS
+    }
+    spectrum_traces <- length(traces)
+    if(is.data.frame(combo) && nrow(combo) > 0){
+        add(list(x=round(combo$Energy, 4), y=signif(combo$CPS, 6), type="scatter", mode="lines", line=list(color="#4d4d4d", width=1, dash="dot"), name="Background", showlegend=FALSE))
+    }
+    shapes <- list(); line_groups <- list(); edge_groups <- list()
+    lines <- spectrumLineData(markers, slots, xlim=spectra_x)
+    if(!is.null(lines)){
+        m <- lines$lines
+        shapes <- lapply(seq_len(nrow(m)), function(i) list(type="line", xref="x", yref="y domain", x0=m$Energy[i], x1=m$Energy[i], y0=0, y1=0.82 * m$Fraction[i],
+            line=list(color=m$Colour[i], width=1.5, dash="dash")))
+        line_groups <- unname(lapply(split(m, paste(m$Element, m$Series)), function(g){
+            principal <- g$Energy[g$Column == SPECTRUM_LINE_PRINCIPAL[[g$Series[1]]]]
+            list(label=paste(g$Element[1], g$Series[1]), tint=spectrumLineTint(g$Colour[1]), principal=if(length(principal) > 0) principal[1] else NULL, x=I(g$Energy), f=I(0.82 * g$Fraction))
+        }))
+    }
+    absorption <- if(!is.null(edges)) spectrumEdgeData(edges, slots, xlim=spectra_x) else NULL
+    if(!is.null(absorption)){
+        for(curve in absorption$curves){
+            el <- curve$Element[1]
+            edge_groups[[length(edge_groups) + 1L]] <- list(element=el, tint=spectrumLineTint(curve$Colour[1]), trace=length(traces),
+                x=I(absorption$marks$Energy[absorption$marks$Element == el & absorption$marks$Edge]), level=I(absorption$marks$Level[absorption$marks$Element == el & absorption$marks$Edge]),
+                label=I(absorption$marks$Label[absorption$marks$Element == el & absorption$marks$Edge]), any=I(SPECTRUM_EDGES$Energy[SPECTRUM_EDGES$Element == el]))
+            add(list(x=round(curve$Energy, 4), y=signif(curve$Level, 6), xaxis="x", yaxis="y2", type="scatter", mode="lines", fill="tozeroy", fillcolor=plotlyColour(curve$Colour[1], 0.15),
+                line=list(color=curve$Colour[1], width=1), name=paste(el, "absorption"), showlegend=FALSE, hoverinfo="x+name"))
+        }
+    }
+    y_top <- suppressWarnings(max(y_values, na.rm=TRUE)); y_bottom <- min(0, suppressWarnings(min(y_values, na.rm=TRUE)))
+    y_range <- if(length(ylim) == 2 && all(is.finite(ylim))) sort(ylim) else if(is.finite(y_top)) c(y_bottom, y_top + 0.05 * (y_top - y_bottom)) else NULL
+    axis_style <- list(gridcolor=grid, linecolor="#b3b3b3", showline=TRUE, mirror=TRUE, zeroline=FALSE, ticks="outside", tickcolor="#b3b3b3")
+    xaxis <- c(list(title=list(text="Energy (keV)"), anchor=if(is.null(absorption)) "y" else "y2"), axis_style)
+    if(length(xlim) == 2 && all(is.finite(xlim))) xaxis$range <- sort(xlim)
+    yaxis <- c(list(title=list(text=ylab), domain=if(is.null(absorption)) c(0, 1) else c(0.34, 1)), axis_style)
+    if(!is.null(y_range)) yaxis$range <- y_range
+    layout <- list(xaxis=xaxis, yaxis=yaxis, shapes=shapes, showlegend=isTRUE(legend), legend=list(orientation="h", y=-0.18), hovermode="closest", dragmode="pan",
+        uirevision=revision, font=list(size=13, color="#333333"), plot_bgcolor="white", paper_bgcolor="white", margin=list(t=30, r=20, b=60, l=72))
+    if(!is.null(absorption)) layout$yaxis2 <- c(list(title=list(text="Absorption"), domain=c(0, 0.26), range=c(0, 1.32), showticklabels=FALSE, fixedrange=TRUE), axis_style)
+    # Dragging pans (box zoom stays in the toolbar); the wheel, and a trackpad pinch, zoom around the cursor. plotly's own double-click reset is off: a double-click or double tap returns to the full spectrum through SPECTRUM_PLOTLY_JS.
+    p <- plotly::as_widget(list(data=traces, layout=layout, config=list(scrollZoom=TRUE, doubleClick=FALSE, displaylogo=FALSE)))
+    attr(p$x, "TOJSON_FUNC") <- plotlyJSON
+    # The spectra are the first traces added, so their indices are 0 to spectrum_traces - 1.
+    htmlwidgets::onRender(p, SPECTRUM_PLOTLY_JS, data=list(autoscale=isTRUE(autoscale), spectra=I(seq_len(spectrum_traces) - 1L),
+        lineGroups=line_groups, edgeGroups=edge_groups, grey=SPECTRUM_LINE_GREY))
+}
 
 Hodder.v.old <- function(y)
 {
