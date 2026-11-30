@@ -974,10 +974,13 @@ plotlyColour <- function(colour, alpha=1){
 # - Each element series is labelled at its principal line when that is in view, otherwise at its strongest line in view (opts.lineGroups).
 # - As in the ggplot engine, an element's absorption curve shows only while one of its edges (any shell) is in view. Each edge in view of its picked series is labelled; an element whose edges in view all belong to other series is labelled once at its highest point as "<El> absorption" (opts.edgeGroups).
 # - Labels sit in rows with a leader to their line. Each label is sized from its text and the plot's width in pixels, and takes the first row it fits in, so labels never overlap.
+# - Labels fill a fixed set of slots that spectrumPlotly lays out hidden, and change through Plotly.react, which redraws only the labels that changed; a relayout of any annotation recalculates every trace, a long pause with many spectra. Labels out of view, and absorption curves without an edge in view, are hidden by opacity (curves also drop their hover) rather than visible, which would recalculate too; hidden labels sit mid-spectrum (opts.slot) so they never widen plotly's autorange. A refresh that changes neither labels nor axes draws nothing.
+# - Scrolling over a plot panel or the energy axis, with a wheel or a trackpad (a trackpad pinch arrives as a wheel with Ctrl), zooms here rather than in plotly.js, whose wheel zoom relays out 50 ms after each pause and zooms the y axis around the cursor, so a trackpad scroll would snap y and redraw at every pause. The energy axis zooms around the cursor at plotly's rate, with at most one relayout per frame; with Auto-scale Y on the y axis follows the window as it zooms, otherwise the spectra panel also zooms y around the cursor as plotly's does. Labels update once the wheel has been still for a moment. A wheel event the page cannot cancel belongs to a page scroll already under way, so it scrolls the page and leaves the plot alone.
 # - Touch screens: touches that start on a plot panel are handled here, since plotly.js has no pinch and its own touch drag swallows taps. One finger pans; two fingers zoom around their midpoint and pan as they move (with Auto-scale Y the y axis follows the window as it zooms); a tap shows the hover readout; a double tap returns to the full spectrum. The page doesn't scroll or zoom under those touches, while touches on the margins still scroll the page and the axes, legend and toolbar keep plotly's own touch handling. Labels update when the fingers lift. In the absorption panel, touch moves only the energy axis, as the mouse does.
-# - Ctrl-drag (or Cmd-drag) on a plot panel stretches or compacts one axis, chosen by the first few pixels of movement: sideways the energy axis around the point pressed (with Auto-scale Y the y axis follows), up and down the counts axis from its bottom, so peaks grow from the baseline. Each 100 px doubles or halves the scale. A Mac's Ctrl-click context menu is suppressed over the plot.
-# - A redraw from Shiny (an element picked, spectra shown or hidden on the Display tab) keeps the viewer's view; with Auto-scale Y on, it refits the y axis to the window when the drawn data changed (opts.data), so a stretched counts axis survives a redraw that only changes the overlays. plotly's R binding redraws with Plotly.purge() and newPlot(), which drops both the view (so uirevision never applies) and the plot's event handlers, so the view is recorded after every move and put back here, unless the opening view changed (opts.home: new spectra, units or view, or a ggplot zoom).
-# The plotly event handlers are bound again on every render, since purge() removes them; the touch listeners belong to the element and are bound once. All of them read the latest options.
+# - Ctrl-drag (or Cmd-drag) stretches or compacts one axis. On a plot panel the axis is chosen by the first 8 px of movement, past the jitter of pressing a trackpad: sideways the energy axis around the point pressed (with Auto-scale Y the y axis follows), up and down the counts axis from its bottom, so peaks grow from the baseline; the absorption panel stretches only the energy axis. On the energy or counts axis itself it stretches that axis. Each 100 px doubles or halves the scale. A move with no button down ends the stretch, in case its release was lost. A Mac's Ctrl-click context menu is suppressed over the plot and its axes.
+# - A redraw from Shiny (an element picked, spectra shown or hidden on the Display tab) keeps the viewer's view; with Auto-scale Y on, it refits the y axis to the window when the drawn data changed (opts.data), so a stretched counts axis survives a redraw that only changes the overlays. plotly's R binding redraws with Plotly.purge() and newPlot(), which drops both the view and the plot's event handlers, so the view is recorded after every move and put back here, unless the opening view changed (opts.home: new spectra, units or view, or a ggplot zoom). The layout has no uirevision, which those redraws drop anyway, and with which Plotly.react would put plotly's own pan and zoom ranges back over the ranges set here.
+# - While a wheel, touch or stretch gesture runs, relayouts don't refresh the labels (el._spectrumGesture); each gesture refreshes them as it ends, once no other gesture is still running.
+# The plotly event handlers are bound again on every render, since purge() removes them; the wheel, touch and mouse listeners belong to the element and are bound once. All of them read the latest options.
 SPECTRUM_PLOTLY_JS <- paste(c(
     "function(el, x, opts) {",
     "  el._spectrumOpts = opts;",
@@ -986,6 +989,7 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "  el._spectrumRendered = true;",
     "  el._spectrumHome = opts.home;",
     "  el._spectrumData = opts.data;",
+    "  el._spectrumLabels = null;",
     "  var ink = '#0b0b0b';",
     "  function arr(v) { return (v === null || v === undefined) ? [] : [].concat(v); }",
     "  function rows(items, perPx, charPx) {",
@@ -1015,55 +1019,67 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "    return [lo, hi + 0.05 * span];",
     "  }",
     "  function labels(o, x0, x1) {",
-    "    var perPx = (x1 - x0) / Math.max(1, el._fullLayout.xaxis._length), ann = [], picks = [], marks = [], shown = [], traces = [];",
+    "    var L = el._fullLayout, perPx = (x1 - x0) / Math.max(1, L.xaxis._length), ann = [], picks = [], marks = [], shown = [], traces = [], hover = [];",
+    "    function place(items, charPx) {",
+    "      var r = rows(items.filter(function(p) { return p.on; }), perPx, charPx), n = 0;",
+    "      return items.map(function(p) { return p.on ? r[n++] : 0; });",
+    "    }",
+    "    function label(p, yref, ay, pad, size) {",
+    "      return {x: p.x, y: p.y, xref: 'x', yref: yref, ax: p.x, ay: ay, axref: 'x', ayref: yref, text: p.text, opacity: p.on ? 1 : 0,",
+    "        showarrow: true, arrowhead: 0, arrowwidth: 1, arrowcolor: o.grey, bgcolor: p.tint, bordercolor: ink, borderwidth: 1, borderpad: pad, font: {color: ink, size: size}};",
+    "    }",
     "    arr(o.lineGroups).forEach(function(g) {",
     "      var xs = arr(g.x), fs = arr(g.f), best = -1;",
     "      for (var i = 0; i < xs.length; i++) {",
     "        if (xs[i] < x0 || xs[i] > x1) continue;",
-    "        if (g.principal !== null && xs[i] === g.principal) { best = i; break; }",
+    "        if (xs[i] === g.principal) { best = i; break; }",
     "        if (best < 0 || fs[i] > fs[best]) best = i;",
     "      }",
-    "      if (best >= 0) picks.push({x: xs[best], y: fs[best], text: g.label, tint: g.tint});",
+    "      picks.push(best < 0 ? {x: o.slot, y: 0, text: g.label, tint: g.tint, on: false} : {x: xs[best], y: fs[best], text: g.label, tint: g.tint, on: true});",
     "    });",
-    "    var r = rows(picks, perPx, 7.4), rowTop = 26 / Math.max(1, el._fullLayout.yaxis._length);",
-    "    picks.forEach(function(p, i) {",
-    "      ann.push({x: p.x, y: p.y, xref: 'x', yref: 'y domain', ax: p.x, ay: 0.975 - rowTop * r[i], axref: 'x', ayref: 'y domain', text: p.text,",
-    "        showarrow: true, arrowhead: 0, arrowwidth: 1, arrowcolor: o.grey, bgcolor: p.tint, bordercolor: ink, borderwidth: 1, borderpad: 3, font: {color: ink, size: 13}});",
-    "    });",
+    "    var rowTop = 26 / Math.max(1, L.yaxis._length);",
+    "    place(picks, 7.4).forEach(function(row, i) { ann.push(label(picks[i], 'y domain', 0.975 - rowTop * row, 3, 13)); });",
     "    arr(o.edgeGroups).forEach(function(g) {",
     "      var any = arr(g.any), visible = any.length === 0 || any.some(function(e) { return e >= x0 && e <= x1; });",
-    "      traces.push(g.trace); shown.push(visible);",
-    "      if (!visible) return;",
-    "      var mx = arr(g.x), my = arr(g.level), ml = arr(g.label), n = 0;",
-    "      for (var i = 0; i < mx.length; i++) if (mx[i] >= x0 && mx[i] <= x1) { marks.push({x: mx[i], y: my[i], text: ml[i], tint: g.tint}); n++; }",
-    "      if (n > 0) return;",
-    "      var t = el.data[g.trace], bx = null, by = -Infinity;",
-    "      if (!t) return;",
-    "      for (var k = 0; k < t.x.length; k++) if (t.x[k] >= x0 && t.x[k] <= x1 && t.y[k] > by) { by = t.y[k]; bx = t.x[k]; }",
-    "      if (bx !== null) marks.push({x: bx, y: by, text: g.element + ' absorption', tint: g.tint});",
+    "      var mx = arr(g.x), my = arr(g.level), ml = arr(g.label), t = el.data[g.trace], n = 0;",
+    "      traces.push(g.trace); shown.push(visible); hover.push(g.hover);",
+    "      for (var i = 0; i < mx.length; i++) {",
+    "        var on = visible && mx[i] >= x0 && mx[i] <= x1;",
+    "        marks.push({x: on ? mx[i] : o.slot, y: on ? my[i] : 0, text: ml[i], tint: g.tint, on: on});",
+    "        if (on) n++;",
+    "      }",
+    "      var fallback = {x: o.slot, y: 0, text: g.element + ' absorption', tint: g.tint, on: false};",
+    "      if (visible && n === 0 && t) for (var k = 0, by = -Infinity; k < t.x.length; k++) if (t.x[k] >= x0 && t.x[k] <= x1 && t.y[k] > by) { by = t.y[k]; fallback.x = t.x[k]; fallback.y = by; fallback.on = true; }",
+    "      marks.push(fallback);",
     "    });",
-    "    var r2 = rows(marks, perPx, 6.9), y2 = el._fullLayout.yaxis2, unit = y2 ? (y2.range[1] - y2.range[0]) / Math.max(1, y2._length) : 0, top2 = y2 ? y2.range[1] - 12 * unit : 0;",
-    "    marks.forEach(function(m, i) {",
-    "      ann.push({x: m.x, y: m.y, xref: 'x', yref: 'y2', ax: m.x, ay: top2 - 22 * unit * r2[i], axref: 'x', ayref: 'y2', text: m.text,",
-    "        showarrow: true, arrowhead: 0, arrowwidth: 1, arrowcolor: o.grey, bgcolor: m.tint, bordercolor: ink, borderwidth: 1, borderpad: 2, font: {color: ink, size: 12}});",
-    "    });",
-    "    return {annotations: ann, traces: traces, shown: shown};",
+    "    var y2 = L.yaxis2, unit = y2 ? (y2.range[1] - y2.range[0]) / Math.max(1, y2._length) : 0, top2 = y2 ? y2.range[1] - 12 * unit : 0;",
+    "    place(marks, 6.9).forEach(function(row, i) { ann.push(label(marks[i], 'y2', top2 - 22 * unit * row, 2, 12)); });",
+    "    return {annotations: ann, traces: traces, shown: shown, hover: hover};",
     "  }",
     "  function record() {",
     "    var L = el._fullLayout;",
     "    if (L && L.xaxis && L.yaxis) el._spectrumView = {x: L.xaxis.range.slice(), y: L.yaxis.range.slice()};",
     "  }",
     "  function refresh(reset, view) {",
-    "    var o = el._spectrumOpts, xr = view ? view.x : el._fullLayout.xaxis.range, x0 = Math.min(xr[0], xr[1]), x1 = Math.max(xr[0], xr[1]);",
+    "    var o = el._spectrumOpts, L = el._fullLayout, xr = view ? view.x : L.xaxis.range, x0 = Math.min(xr[0], xr[1]), x1 = Math.max(xr[0], xr[1]);",
     "    var width = x1 - x0, last = el._spectrumWidth, zoomed = last !== undefined && Math.abs(width - last) > 1e-6 * Math.max(width, last);",
     "    el._spectrumWidth = width;",
-    "    var fit = reset || zoomed;",
-    "    var l = labels(o, x0, x1), update = {annotations: l.annotations};",
-    "    if (view) { update['xaxis.range'] = view.x.slice(); update['yaxis.range'] = view.y.slice(); }",
-    "    if (fit && o.autoscale) { var y = fitY(o, x0, x1); if (y) update['yaxis.range'] = y; }",
+    "    var l = labels(o, x0, x1), key = JSON.stringify([l.annotations, l.shown]), axes = {};",
+    "    if (view) { axes['xaxis.range'] = view.x.slice(); axes['yaxis.range'] = view.y.slice(); }",
+    "    var y = (reset || zoomed) && o.autoscale ? fitY(o, x0, x1) : null, now = L.yaxis.range;",
+    "    if (y && (view || Math.abs(y[0] - now[0]) + Math.abs(y[1] - now[1]) > 1e-9 * Math.abs(now[1] - now[0]))) axes['yaxis.range'] = y;",
+    "    var relabel = key !== el._spectrumLabels;",
+    "    if (!relabel && Object.keys(axes).length === 0) { record(); return; }",
     "    el._spectrumBusy = true;",
-    "    var done = function() { el._spectrumBusy = false; record(); };",
-    "    var call = l.traces.length > 0 ? Plotly.update(el, {visible: l.shown}, update, l.traces) : Plotly.relayout(el, update);",
+    "    var done = function() { el._spectrumBusy = false; record(); }, call;",
+    "    if (relabel) {",
+    "      el._spectrumLabels = key;",
+    "      l.traces.forEach(function(k, i) { var t = el.data[k]; if (t) { t.opacity = l.shown[i] ? 1 : 0; t.hoverinfo = l.shown[i] ? l.hover[i] : 'skip'; } });",
+    "      var lay = Object.assign({}, el.layout, {annotations: l.annotations});",
+    "      if (axes['xaxis.range']) lay.xaxis = Object.assign({}, el.layout.xaxis, {range: axes['xaxis.range'], autorange: false});",
+    "      if (axes['yaxis.range']) lay.yaxis = Object.assign({}, el.layout.yaxis, {range: axes['yaxis.range'], autorange: false});",
+    "      call = Plotly.react(el, el.data, lay);",
+    "    } else call = Plotly.relayout(el, axes);",
     "    call.then(done, done);",
     "  }",
     "  function home() {",
@@ -1092,7 +1108,8 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "  }",
     "  if (!el._spectrumPointer) {",
     "    el._spectrumPointer = true;",
-    "    var g = null, frame = null, pending = null, lastTap = null;",
+    "    var g = null, st = null, wheel = null, frame = null, pending = null, lastTap = null;",
+    "    var drags = '.nsewdrag, .ewdrag, .wdrag, .edrag, .nsdrag, .ndrag, .sdrag';",
     "    function local(t) { var b = el.getBoundingClientRect(); return [t.clientX - b.left, t.clientY - b.top]; }",
     "    function panelAt(p) { var a = el._fullLayout.yaxis2; return a && p[1] >= a._offset && p[1] <= a._offset + a._length ? 'xy2' : 'xy'; }",
     "    function view() {",
@@ -1105,6 +1122,10 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "      if (yr) pending['yaxis.range'] = yr;",
     "      if (frame) return;",
     "      frame = requestAnimationFrame(function() { frame = null; var u = pending; pending = null; if (u) el._spectrumLast = Plotly.relayout(el, u); });",
+    "    }",
+    "    function settle() {",
+    "      var finish = function() { Promise.resolve(el._spectrumLast).then(function() { if (g || st || wheel) return; el._spectrumGesture = false; refresh(false); }); };",
+    "      if (frame) requestAnimationFrame(finish); else finish();",
     "    }",
     "    function begin(touches) {",
     "      var p = local(touches[0]);",
@@ -1140,7 +1161,7 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "        var a = local(t[0]), c = local(t[1]), mid = [(a[0] + c[0]) / 2, (a[1] + c[1]) / 2];",
     "        var k = g.dist / Math.max(1, Math.hypot(a[0] - c[0], a[1] - c[1]));",
     "        var xa = v.x[0] + (g.mid[0] - v.x0) / v.lx * w - (mid[0] - v.x0) / v.lx * w * k, xr = [xa, xa + w * k], yr = null;",
-    "        if (xy && el._spectrumOpts.autoscale) yr = fitY(el._spectrumOpts, xr[0], xr[1]);",
+    "        if (el._spectrumOpts.autoscale) yr = fitY(el._spectrumOpts, xr[0], xr[1]);",
     "        else if (xy) { var yb = v.y[1] - (g.mid[1] - v.y0) / v.ly * h + (mid[1] - v.y0) / v.ly * h * k; yr = [yb - h * k, yb]; }",
     "        schedule(xr, yr);",
     "      }",
@@ -1153,11 +1174,10 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "      g = null;",
     "      if (done.moved || e.type === 'touchcancel') {",
     "        lastTap = null;",
-    "        var finish = function() { Promise.resolve(el._spectrumLast).then(function() { el._spectrumGesture = false; refresh(false); }); };",
-    "        if (frame) requestAnimationFrame(finish); else finish();",
+    "        settle();",
     "        return;",
     "      }",
-    "      el._spectrumGesture = false;",
+    "      if (!st && !wheel) el._spectrumGesture = false;",
     "      var now = Date.now(), L = el._fullLayout;",
     "      if (lastTap && now - lastTap.t < (el._context.doubleClickDelay || 300) && Math.hypot(p[0] - lastTap.p[0], p[1] - lastTap.p[1]) < 30) { lastTap = null; home(); return; }",
     "      lastTap = {t: now, p: p};",
@@ -1166,50 +1186,70 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "    }",
     "    el.addEventListener('touchend', end, {capture: true, passive: false});",
     "    el.addEventListener('touchcancel', end, {capture: true, passive: false});",
-    "    var st = null;",
+    "    el.addEventListener('wheel', function(e) {",
+    "      var t = e.target, d = t && t.closest && t.closest('.nsewdrag, .ewdrag, .wdrag, .edrag');",
+    "      if (!d) return;",
+    "      e.stopPropagation();",
+    "      if (!e.cancelable) return;",
+    "      e.preventDefault();",
+    "      var dy = e.deltaY;",
+    "      if (e.deltaMode === 1) dy *= 40; else if (e.deltaMode === 2) dy *= 800;",
+    "      if (g || st || !dy) return;",
+    "      if (wheel) clearTimeout(wheel); else el._spectrumGesture = true;",
+    "      wheel = setTimeout(function() { wheel = null; settle(); }, 250);",
+    "      var o = el._spectrumOpts, p = local(e), v = view(), k = Math.exp(Math.max(-20, Math.min(20, dy)) / 200);",
+    "      var xc = v.x[0] + (p[0] - v.x0) / v.lx * (v.x[1] - v.x[0]), xr = [xc + (v.x[0] - xc) * k, xc + (v.x[1] - xc) * k], yr = null;",
+    "      if (o.autoscale) yr = fitY(o, xr[0], xr[1]);",
+    "      else if (d.classList.contains('nsewdrag') && panelAt(p) === 'xy') { var yc = v.y[1] - (p[1] - v.y0) / v.ly * (v.y[1] - v.y[0]); yr = [yc + (v.y[0] - yc) * k, yc + (v.y[1] - yc) * k]; }",
+    "      schedule(xr, yr);",
+    "    }, {capture: true, passive: false});",
+    "    function stretchStop() {",
+    "      window.removeEventListener('mousemove', stretchMove, true);",
+    "      window.removeEventListener('mouseup', stretchEnd, true);",
+    "      document.documentElement.style.cursor = st.cursor;",
+    "      st = null;",
+    "    }",
+    "    function stretchEnd(e) {",
+    "      if (!st) return;",
+    "      e.preventDefault(); e.stopPropagation();",
+    "      stretchStop();",
+    "      settle();",
+    "    }",
     "    function stretchMove(e) {",
     "      if (!st) return;",
     "      e.preventDefault(); e.stopPropagation();",
-    "      var p = local(e), dx = p[0] - st.p[0], dy = p[1] - st.p[1], v = st.v;",
-    "      if (!st.axis) {",
-    "        if (Math.max(Math.abs(dx), Math.abs(dy)) < 4) return;",
-    "        st.axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';",
+    "      if (e.buttons === 0) { stretchEnd(e); return; }",
+    "      var o = el._spectrumOpts, p = local(e), dx = p[0] - st.p[0], dy = p[1] - st.p[1], v = st.v;",
+    "      if (!st.moved) {",
+    "        if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;",
+    "        st.moved = true;",
+    "        if (!st.axis) st.axis = st.panel === 'xy2' || Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';",
     "        document.documentElement.style.cursor = st.axis === 'x' ? 'ew-resize' : 'ns-resize';",
     "      }",
     "      if (st.axis === 'x') {",
     "        var w = v.x[1] - v.x[0], k = Math.pow(2, -dx / 100), f = (st.p[0] - v.x0) / v.lx, xa = v.x[0] + f * w * (1 - k), xr = [xa, xa + w * k];",
-    "        schedule(xr, st.panel === 'xy' && el._spectrumOpts.autoscale ? fitY(el._spectrumOpts, xr[0], xr[1]) : null);",
+    "        schedule(xr, o.autoscale ? fitY(o, xr[0], xr[1]) : null);",
     "      } else if (st.panel === 'xy') {",
     "        var h = v.y[1] - v.y[0];",
     "        schedule(v.x.slice(), [v.y[0], v.y[0] + h * Math.pow(2, dy / 100)]);",
     "      }",
     "    }",
-    "    function stretchEnd(e) {",
-    "      if (!st) return;",
-    "      e.preventDefault(); e.stopPropagation();",
-    "      window.removeEventListener('mousemove', stretchMove, true);",
-    "      window.removeEventListener('mouseup', stretchEnd, true);",
-    "      document.documentElement.style.cursor = st.cursor;",
-    "      var moved = st.axis !== null;",
-    "      st = null;",
-    "      if (!moved) { el._spectrumGesture = false; return; }",
-    "      var finish = function() { Promise.resolve(el._spectrumLast).then(function() { el._spectrumGesture = false; refresh(false); }); };",
-    "      if (frame) requestAnimationFrame(finish); else finish();",
-    "    }",
     "    el.addEventListener('mousedown', function(e) {",
-    "      var t = e.target;",
-    "      if (!(e.ctrlKey || e.metaKey) || st || g || !(t && t.closest && t.closest('.nsewdrag'))) return;",
+    "      var t = e.target, d = t && t.closest && t.closest(drags);",
+    "      if (!(e.ctrlKey || e.metaKey) || g || !d) return;",
     "      e.preventDefault(); e.stopPropagation();",
+    "      if (st) stretchStop();",
     "      Plotly.Fx.unhover(el);",
-    "      var p = local(e);",
-    "      st = {p: p, v: view(), panel: panelAt(p), axis: null, cursor: document.documentElement.style.cursor};",
+    "      var p = local(e), c = d.classList;",
+    "      st = {p: p, v: view(), panel: panelAt(p), moved: false, cursor: document.documentElement.style.cursor,",
+    "        axis: c.contains('nsewdrag') ? null : c.contains('ewdrag') || c.contains('wdrag') || c.contains('edrag') ? 'x' : 'y'};",
     "      el._spectrumGesture = true;",
     "      window.addEventListener('mousemove', stretchMove, true);",
     "      window.addEventListener('mouseup', stretchEnd, true);",
     "    }, true);",
     "    el.addEventListener('contextmenu', function(e) {",
     "      var t = e.target;",
-    "      if ((e.ctrlKey || st) && t && t.closest && t.closest('.nsewdrag')) e.preventDefault();",
+    "      if ((e.ctrlKey || st) && t && t.closest && t.closest(drags)) e.preventDefault();",
     "    }, true);",
     "  }",
     "  refresh(changed, keep);",
@@ -1256,16 +1296,22 @@ spectrumPlotly <- function(data, summary=NULL, variance=FALSE, legend=FALSE, yla
         }))
     }
     absorption <- if(!is.null(edges)) spectrumEdgeData(edges, slots, xlim=spectra_x) else NULL
+    # The browser hides an absorption curve with no edge in view by dropping its hover and gives this hover back when an edge comes into view.
+    edge_hover <- "x+name"
     if(!is.null(absorption)){
         for(curve in absorption$curves){
             el <- curve$Element[1]
-            edge_groups[[length(edge_groups) + 1L]] <- list(element=el, tint=spectrumLineTint(curve$Colour[1]), trace=length(traces),
+            edge_groups[[length(edge_groups) + 1L]] <- list(element=el, tint=spectrumLineTint(curve$Colour[1]), trace=length(traces), hover=edge_hover,
                 x=I(absorption$marks$Energy[absorption$marks$Element == el & absorption$marks$Edge]), level=I(absorption$marks$Level[absorption$marks$Element == el & absorption$marks$Edge]),
                 label=I(absorption$marks$Label[absorption$marks$Element == el & absorption$marks$Edge]), any=I(SPECTRUM_EDGES$Energy[SPECTRUM_EDGES$Element == el]))
             add(list(x=round(curve$Energy, 4), y=signif(curve$Level, 6), xaxis="x", yaxis="y2", type="scatter", mode="lines", fill="tozeroy", fillcolor=plotlyColour(curve$Colour[1], 0.15),
-                line=list(color=curve$Colour[1], width=1), name=paste(el, "absorption"), showlegend=FALSE, hoverinfo="x+name"))
+                line=list(color=curve$Colour[1], width=1), name=paste(el, "absorption"), showlegend=FALSE, hoverinfo=edge_hover))
         }
     }
+    # Hidden label slots in the order SPECTRUM_PLOTLY_JS fills them: one per element series, then for each absorption curve one per edge mark and one for its "<El> absorption" label. The browser moves, fills and shows them for each window with Plotly.react, which redraws only the labels that changed while the slots keep their count and axis references. Hidden slots sit mid-spectrum, where they can't widen the autorange.
+    slot_x <- round(mean(spectra_x), 4)
+    label_slot <- function(yref) list(x=slot_x, y=0, xref="x", yref=yref, ax=slot_x, ay=0, axref="x", ayref=yref, text="", showarrow=FALSE, opacity=0)
+    label_slots <- c(rep(list(label_slot("y domain")), length(line_groups)), rep(list(label_slot("y2")), sum(vapply(edge_groups, function(g) length(g$x) + 1L, 1L))))
     y_top <- suppressWarnings(max(y_values, na.rm=TRUE)); y_bottom <- min(0, suppressWarnings(min(y_values, na.rm=TRUE)))
     y_range <- if(length(ylim) == 2 && all(is.finite(ylim))) sort(ylim) else if(is.finite(y_top)) c(y_bottom, y_top + 0.05 * (y_top - y_bottom)) else NULL
     axis_style <- list(gridcolor=grid, linecolor="#b3b3b3", showline=TRUE, mirror=TRUE, zeroline=FALSE, ticks="outside", tickcolor="#b3b3b3")
@@ -1273,10 +1319,10 @@ spectrumPlotly <- function(data, summary=NULL, variance=FALSE, legend=FALSE, yla
     if(length(xlim) == 2 && all(is.finite(xlim))) xaxis$range <- sort(xlim)
     yaxis <- c(list(title=list(text=ylab), domain=if(is.null(absorption)) c(0, 1) else c(0.34, 1)), axis_style)
     if(!is.null(y_range)) yaxis$range <- y_range
-    layout <- list(xaxis=xaxis, yaxis=yaxis, shapes=shapes, showlegend=isTRUE(legend), legend=list(orientation="h", y=-0.18), hovermode="closest", dragmode="pan",
-        uirevision=revision, font=list(size=13, color="#333333"), plot_bgcolor="white", paper_bgcolor="white", margin=list(t=30, r=20, b=60, l=72))
+    layout <- list(xaxis=xaxis, yaxis=yaxis, shapes=shapes, annotations=label_slots, showlegend=isTRUE(legend), legend=list(orientation="h", y=-0.18), hovermode="closest", dragmode="pan",
+        font=list(size=13, color="#333333"), plot_bgcolor="white", paper_bgcolor="white", margin=list(t=30, r=20, b=60, l=72))
     if(!is.null(absorption)) layout$yaxis2 <- c(list(title=list(text="Absorption"), domain=c(0, 0.26), range=c(0, 1.32), showticklabels=FALSE, fixedrange=TRUE), axis_style)
-    # Dragging pans (box zoom stays in the toolbar); the wheel, and a trackpad pinch, zoom around the cursor. plotly's own double-click reset is off: a double-click or double tap returns to the full spectrum through SPECTRUM_PLOTLY_JS.
+    # Dragging pans (box zoom stays in the toolbar); the wheel, and a trackpad pinch, zoom around the cursor, over the plot panels and the energy axis through SPECTRUM_PLOTLY_JS and over the counts axis through plotly's scrollZoom. plotly's own double-click reset is off: a double-click or double tap returns to the full spectrum through SPECTRUM_PLOTLY_JS.
     p <- plotly::as_widget(list(data=traces, layout=layout, config=list(scrollZoom=TRUE, doubleClick=FALSE, displaylogo=FALSE)))
     attr(p$x, "TOJSON_FUNC") <- plotlyJSON
     # The spectra are the first traces added, so their indices are 0 to spectrum_traces - 1. home names the opening view: a redraw with the same one keeps the viewer's view. drawn identifies the drawn data: a redraw with new data refits y.
@@ -1284,7 +1330,7 @@ spectrumPlotly <- function(data, summary=NULL, variance=FALSE, legend=FALSE, yla
     values <- if(isTRUE(variance) && !is.null(summary)) unlist(summary[, intersect(c("Energy", "Min", "Max", "Mean"), names(summary))], use.names=FALSE) else c(data$Energy, data$CPS)
     drawn <- paste(nrow(data), paste(unique(as.character(data$Spectrum)), collapse="|"), format(sum(values, na.rm=TRUE), digits=15), sep="|")
     htmlwidgets::onRender(p, SPECTRUM_PLOTLY_JS, data=list(autoscale=isTRUE(autoscale), spectra=I(seq_len(spectrum_traces) - 1L),
-        lineGroups=line_groups, edgeGroups=edge_groups, grey=SPECTRUM_LINE_GREY, home=home, data=drawn))
+        lineGroups=line_groups, edgeGroups=edge_groups, grey=SPECTRUM_LINE_GREY, home=home, data=drawn, slot=slot_x))
 }
 
 Hodder.v.old <- function(y)
