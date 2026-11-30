@@ -975,14 +975,17 @@ plotlyColour <- function(colour, alpha=1){
 # - As in the ggplot engine, an element's absorption curve shows only while one of its edges (any shell) is in view. Each edge in view of its picked series is labelled; an element whose edges in view all belong to other series is labelled once at its highest point as "<El> absorption" (opts.edgeGroups).
 # - Labels sit in rows with a leader to their line. Each label is sized from its text and the plot's width in pixels, and takes the first row it fits in, so labels never overlap.
 # - Touch screens: touches that start on a plot panel are handled here, since plotly.js has no pinch and its own touch drag swallows taps. One finger pans; two fingers zoom around their midpoint and pan as they move (with Auto-scale Y the y axis follows the window as it zooms); a tap shows the hover readout; a double tap returns to the full spectrum. The page doesn't scroll or zoom under those touches, while touches on the margins still scroll the page and the axes, legend and toolbar keep plotly's own touch handling. Labels update when the fingers lift. In the absorption panel, touch moves only the energy axis, as the mouse does.
-# - A redraw from Shiny (an element picked, spectra shown or hidden on the Display tab) keeps the viewer's view, and with Auto-scale Y on refits the y axis to the window as a zoom does. plotly's R binding redraws with Plotly.purge() and newPlot(), which drops both the view (so uirevision never applies) and the plot's event handlers, so the view is recorded after every move and put back here, unless the opening view changed (opts.home: new spectra, units or view, or a ggplot zoom).
+# - Ctrl-drag (or Cmd-drag) on a plot panel stretches or compacts one axis, chosen by the first few pixels of movement: sideways the energy axis around the point pressed (with Auto-scale Y the y axis follows), up and down the counts axis from its bottom, so peaks grow from the baseline. Each 100 px doubles or halves the scale. A Mac's Ctrl-click context menu is suppressed over the plot.
+# - A redraw from Shiny (an element picked, spectra shown or hidden on the Display tab) keeps the viewer's view; with Auto-scale Y on, it refits the y axis to the window when the drawn data changed (opts.data), so a stretched counts axis survives a redraw that only changes the overlays. plotly's R binding redraws with Plotly.purge() and newPlot(), which drops both the view (so uirevision never applies) and the plot's event handlers, so the view is recorded after every move and put back here, unless the opening view changed (opts.home: new spectra, units or view, or a ggplot zoom).
 # The plotly event handlers are bound again on every render, since purge() removes them; the touch listeners belong to the element and are bound once. All of them read the latest options.
 SPECTRUM_PLOTLY_JS <- paste(c(
     "function(el, x, opts) {",
     "  el._spectrumOpts = opts;",
     "  var redrawn = el._spectrumRendered === true, keep = redrawn && el._spectrumHome === opts.home ? el._spectrumView : null;",
+    "  var changed = redrawn && el._spectrumData !== opts.data;",
     "  el._spectrumRendered = true;",
     "  el._spectrumHome = opts.home;",
+    "  el._spectrumData = opts.data;",
     "  var ink = '#0b0b0b';",
     "  function arr(v) { return (v === null || v === undefined) ? [] : [].concat(v); }",
     "  function rows(items, perPx, charPx) {",
@@ -1087,8 +1090,8 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "    css.textContent = '.spectrum-touch .nsewdrag { touch-action: none; }';",
     "    document.head.appendChild(css);",
     "  }",
-    "  if (!el._spectrumTouch) {",
-    "    el._spectrumTouch = true;",
+    "  if (!el._spectrumPointer) {",
+    "    el._spectrumPointer = true;",
     "    var g = null, frame = null, pending = null, lastTap = null;",
     "    function local(t) { var b = el.getBoundingClientRect(); return [t.clientX - b.left, t.clientY - b.top]; }",
     "    function panelAt(p) { var a = el._fullLayout.yaxis2; return a && p[1] >= a._offset && p[1] <= a._offset + a._length ? 'xy2' : 'xy'; }",
@@ -1163,8 +1166,53 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "    }",
     "    el.addEventListener('touchend', end, {capture: true, passive: false});",
     "    el.addEventListener('touchcancel', end, {capture: true, passive: false});",
+    "    var st = null;",
+    "    function stretchMove(e) {",
+    "      if (!st) return;",
+    "      e.preventDefault(); e.stopPropagation();",
+    "      var p = local(e), dx = p[0] - st.p[0], dy = p[1] - st.p[1], v = st.v;",
+    "      if (!st.axis) {",
+    "        if (Math.max(Math.abs(dx), Math.abs(dy)) < 4) return;",
+    "        st.axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';",
+    "        document.documentElement.style.cursor = st.axis === 'x' ? 'ew-resize' : 'ns-resize';",
+    "      }",
+    "      if (st.axis === 'x') {",
+    "        var w = v.x[1] - v.x[0], k = Math.pow(2, -dx / 100), f = (st.p[0] - v.x0) / v.lx, xa = v.x[0] + f * w * (1 - k), xr = [xa, xa + w * k];",
+    "        schedule(xr, st.panel === 'xy' && el._spectrumOpts.autoscale ? fitY(el._spectrumOpts, xr[0], xr[1]) : null);",
+    "      } else if (st.panel === 'xy') {",
+    "        var h = v.y[1] - v.y[0];",
+    "        schedule(v.x.slice(), [v.y[0], v.y[0] + h * Math.pow(2, dy / 100)]);",
+    "      }",
+    "    }",
+    "    function stretchEnd(e) {",
+    "      if (!st) return;",
+    "      e.preventDefault(); e.stopPropagation();",
+    "      window.removeEventListener('mousemove', stretchMove, true);",
+    "      window.removeEventListener('mouseup', stretchEnd, true);",
+    "      document.documentElement.style.cursor = st.cursor;",
+    "      var moved = st.axis !== null;",
+    "      st = null;",
+    "      if (!moved) { el._spectrumGesture = false; return; }",
+    "      var finish = function() { Promise.resolve(el._spectrumLast).then(function() { el._spectrumGesture = false; refresh(false); }); };",
+    "      if (frame) requestAnimationFrame(finish); else finish();",
+    "    }",
+    "    el.addEventListener('mousedown', function(e) {",
+    "      var t = e.target;",
+    "      if (!(e.ctrlKey || e.metaKey) || st || g || !(t && t.closest && t.closest('.nsewdrag'))) return;",
+    "      e.preventDefault(); e.stopPropagation();",
+    "      Plotly.Fx.unhover(el);",
+    "      var p = local(e);",
+    "      st = {p: p, v: view(), panel: panelAt(p), axis: null, cursor: document.documentElement.style.cursor};",
+    "      el._spectrumGesture = true;",
+    "      window.addEventListener('mousemove', stretchMove, true);",
+    "      window.addEventListener('mouseup', stretchEnd, true);",
+    "    }, true);",
+    "    el.addEventListener('contextmenu', function(e) {",
+    "      var t = e.target;",
+    "      if ((e.ctrlKey || st) && t && t.closest && t.closest('.nsewdrag')) e.preventDefault();",
+    "    }, true);",
     "  }",
-    "  refresh(redrawn, keep);",
+    "  refresh(changed, keep);",
     "}"), collapse="\n")
 
 # A plotly version of the Spectrum plot with the ggplot engine's content: the spectra as lines in ggplot's colours (or in variance mode the min-max band and the dashed mean), the Combo background line, the picked element lines with boxed labels, and with edges (list(K=, L=, M=) of picked elements) their absorption in a panel under the spectra. Element lines are placed relative to the plot area, and the labels are rebuilt for each window in the browser (SPECTRUM_PLOTLY_JS), so both stay in view as it zooms. Zoom, pan and axis stretching run in the browser; xlim and ylim set the opening view, and revision keeps the viewer's zoom across redraws until it changes.
@@ -1231,10 +1279,12 @@ spectrumPlotly <- function(data, summary=NULL, variance=FALSE, legend=FALSE, yla
     # Dragging pans (box zoom stays in the toolbar); the wheel, and a trackpad pinch, zoom around the cursor. plotly's own double-click reset is off: a double-click or double tap returns to the full spectrum through SPECTRUM_PLOTLY_JS.
     p <- plotly::as_widget(list(data=traces, layout=layout, config=list(scrollZoom=TRUE, doubleClick=FALSE, displaylogo=FALSE)))
     attr(p$x, "TOJSON_FUNC") <- plotlyJSON
-    # The spectra are the first traces added, so their indices are 0 to spectrum_traces - 1. home names the opening view: a redraw with the same one keeps the viewer's view.
+    # The spectra are the first traces added, so their indices are 0 to spectrum_traces - 1. home names the opening view: a redraw with the same one keeps the viewer's view. drawn identifies the drawn data: a redraw with new data refits y.
     home <- paste(revision, paste(format(xlim, digits=10), collapse=","), paste(format(ylim, digits=10), collapse=","), sep="|")
+    values <- if(isTRUE(variance) && !is.null(summary)) unlist(summary[, intersect(c("Energy", "Min", "Max", "Mean"), names(summary))], use.names=FALSE) else c(data$Energy, data$CPS)
+    drawn <- paste(nrow(data), paste(unique(as.character(data$Spectrum)), collapse="|"), format(sum(values, na.rm=TRUE), digits=15), sep="|")
     htmlwidgets::onRender(p, SPECTRUM_PLOTLY_JS, data=list(autoscale=isTRUE(autoscale), spectra=I(seq_len(spectrum_traces) - 1L),
-        lineGroups=line_groups, edgeGroups=edge_groups, grey=SPECTRUM_LINE_GREY, home=home))
+        lineGroups=line_groups, edgeGroups=edge_groups, grey=SPECTRUM_LINE_GREY, home=home, data=drawn))
 }
 
 Hodder.v.old <- function(y)

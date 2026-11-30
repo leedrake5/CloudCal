@@ -21,7 +21,7 @@
 # 19. Normalization defaults: every new curve starts on ROI +/- 8 keV around its line on the SNIP baseline, cut where the spectra's data end (zero padding ignored); a line with no window to centre starts on Total Counts of the SNIP baseline; Cal Curves loads the default on an element switch (placeholder models included), and saved or older CalTables keep their normalization
 # 20. Spectrum page element lines: K, L and M pickers take any number of elements, the markers are each series' lines scaled per series with one boxed label drawn in front, marker colours follow the element, and Absorption Edges mirrors the picked elements' absorption below zero with their edges labelled
 # 21. Spectrum page performance: loading spectra and energy alignment run no deconvolution, Deconvolute runs one, displays report the last run without starting one, and a zoomed plot draws only its window
-# 22. Spectrum page plotly engine: the interactive plot carries the ggplot plot's content as compact JSON; in the browser dragging pans, scrolling or pinching zooms and refits y, labels follow the view, a double-click returns to the full spectrum; on a touch screen one finger pans, two fingers zoom, a tap reads out a spectrum and a double tap returns to the full spectrum, without scrolling the page; a Shiny redraw keeps the view and the handlers; every mode renders in the app with ggplot as the default
+# 22. Spectrum page plotly engine: the interactive plot carries the ggplot plot's content as compact JSON; in the browser dragging pans, scrolling or pinching zooms and refits y, labels follow the view, a double-click returns to the full spectrum; on a touch screen one finger pans, two fingers zoom, a tap reads out a spectrum and a double tap returns to the full spectrum, without scrolling the page; Ctrl-drag stretches or compacts one axis; a Shiny redraw keeps the view and the handlers; every mode renders in the app with ggplot as the default
 # 23. Spectrum page Display tab: a tick table shows or hides spectra on the Spectrum plot (both engines, the variance band and a zoom's y fit), Show all/Hide all, a reminder while spectra are hidden, and new spectra show them all again
 # Usage: Rscript tests/release_check.R [path/to/cal.quant] [path/to/spectra_dir] [fp_quant] [examples_dir] [high_energy_mca]
 # Default paths point at local CloudCal Evaluation files; the exit status is nonzero if any check fails.
@@ -1583,6 +1583,7 @@ if (chrome22) {
         settle <- "new Promise(function(res){ var n = 0, check = function(){ var gd = document.querySelector('.js-plotly-plot'); if (gd && gd._fullLayout && (gd.layout.annotations || []).length && !gd._spectrumBusy && !gd._spectrumGesture) res(true); else if (n++ < 200) setTimeout(check, 25); else res(false); }; setTimeout(check, 100); })"
         b$Runtime$evaluate(settle, awaitPromise = TRUE)
         value <- function(js) b$Runtime$evaluate(js, returnByValue = TRUE)$result$value
+        value("window.menus22 = []; document.addEventListener('contextmenu', function(e){ window.menus22.push(e.defaultPrevented); }, false)")
         state <- function() jsonlite::fromJSON(value("(function(){ var gd = document.querySelector('.js-plotly-plot'), L = gd._fullLayout; return JSON.stringify({x: L.xaxis.range, y: L.yaxis.range, labels: gd.layout.annotations.map(function(a){ return a.text; }), shown: gd.data.filter(function(t){ return t.yaxis === 'y2'; }).map(function(t){ return t.visible !== false; }), hover: document.querySelectorAll('.hoverlayer .hovertext').length, scroll: window.scrollY, zoom: window.visualViewport ? window.visualViewport.scale : 1}); })()"))
         relayout <- function(js){ b$Runtime$evaluate(paste0("Plotly.relayout(document.querySelector('.js-plotly-plot'), ", js, ")"), awaitPromise = TRUE); b$Runtime$evaluate(settle, awaitPromise = TRUE) }
         full <- state(); relayout("{'xaxis.range': [11, 13.5]}"); zoom <- state(); relayout("{'xaxis.autorange': true}"); reset <- state()
@@ -1619,10 +1620,21 @@ if (chrome22) {
         relayout("{'xaxis.range': [5, 8]}"); rezoom <- state()
         mouse("mousePressed", cx, cy, button = "left", buttons = 1, clickCount = 1); mouse("mouseReleased", cx, cy, button = "left", clickCount = 1)
         mouse("mousePressed", cx, cy, button = "left", buttons = 1, clickCount = 2); mouse("mouseReleased", cx, cy, button = "left", clickCount = 2); rehome <- after()
+        # Ctrl-drag stretches one axis: sideways the energy axis around the point pressed, up the counts axis from its bottom; a redraw with the same data keeps the stretch.
+        ctrl <- function(from, to){
+            mouse("mousePressed", from[1], from[2], button = "left", buttons = 1, clickCount = 1, modifiers = 2)
+            for (k in 1:10) { mouse("mouseMoved", from[1] + (to[1] - from[1]) * k / 10, from[2] + (to[2] - from[2]) * k / 10, button = "left", buttons = 1, modifiers = 2); Sys.sleep(0.016) }
+            mouse("mouseReleased", to[1], to[2], button = "left", clickCount = 1, modifiers = 2); after()
+        }
+        press <- c(box$x0 + 0.3 * box$w, box$y0 + 0.6 * box$h)
+        stretched <- ctrl(press, press + c(100, 0)); compacted <- ctrl(press, press - c(100, 0)); taller <- ctrl(press, press - c(0, 100))
+        b$Runtime$evaluate("(function(){ var gd = document.querySelector('.js-plotly-plot'), p = window.redraw22, hook = p.jsHooks.render[0]; Plotly.purge(gd); gd.data = undefined; gd.layout = undefined; return Plotly.newPlot(gd, p.x).then(function(){ eval('(' + hook.code + ')').call({}, gd, p.x, hook.data); }); })()", awaitPromise = TRUE)
+        kept <- after()
         spectra <- function() value("document.querySelector('.js-plotly-plot').data.filter(function(t){ return t.type === 'scattergl'; }).length")
         list(full = full, zoom = zoom, reset = reset, panned = panned, scrolled = scrolled, pinched = pinched, doubled = doubled,
             tpanned = tpanned, tlifted = tlifted, tspread = tspread, tdouble = tdouble, ttap = ttap,
-            before = before, redrawn = redrawn, rezoom = rezoom, rehome = rehome, spectra_after = spectra())
+            before = before, redrawn = redrawn, rezoom = rezoom, rehome = rehome, spectra_after = spectra(),
+            box = box, press = press, stretched = stretched, compacted = compacted, taller = taller, kept = kept, menus = unlist(value("window.menus22")))
     }
     sec22 <- tryCatch(browser22(), error = function(e) list(error = conditionMessage(e)))
     if (!is.null(sec22$error)) message("    browser error: ", sec22$error)
@@ -1653,6 +1665,14 @@ if (chrome22) {
         bf <- sec22$before; rd <- sec22$redrawn; rz <- sec22$rezoom; rh <- sec22$rehome
         isTRUE(all.equal(rd$x, bf$x, tolerance = 1e-6)) && rd$y[2] < bf$y[2] && isTRUE(sec22$spectra_after == 1) &&
             "Fe K" %in% rz$labels && !"Fe K" %in% rd$labels && isTRUE(all.equal(rh$x, sec22$full$x, tolerance = 1e-3))
+    })
+    check("in a browser, Ctrl-drag stretches the plotly plot's energy axis around the point pressed (and compacts it back), stretches the counts axis from zero, keeps a counts stretch through a redraw of the same data, and suppresses the Mac Ctrl-click menu", {
+        rh <- sec22$rehome; sx <- sec22$stretched; cp <- sec22$compacted; tl <- sec22$taller; kp <- sec22$kept
+        at <- function(v) v$x[1] + (sec22$press[1] - sec22$box$x0) / sec22$box$w * diff(v$x)
+        isTRUE(all.equal(diff(sx$x), diff(rh$x) / 2, tolerance = 1e-3)) && abs(at(sx) - at(rh)) < 1e-3 * diff(rh$x) &&
+            isTRUE(all.equal(diff(cp$x), diff(rh$x), tolerance = 1e-3)) &&
+            isTRUE(all.equal(tl$x, cp$x, tolerance = 1e-6)) && tl$y[1] == cp$y[1] && isTRUE(all.equal(diff(tl$y), diff(cp$y) / 2, tolerance = 1e-3)) &&
+            isTRUE(all.equal(kp$x, tl$x, tolerance = 1e-6)) && isTRUE(all.equal(kp$y, tl$y, tolerance = 1e-6)) && all(sec22$menus)
     })
 } else message("  [SKIP] plotly browser check: no Chrome for chromote")
 sec22s <- new.env()
