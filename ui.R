@@ -73,6 +73,7 @@ conditionalPanel("input.spectrumengine != 'plotly'",
 conditionalPanel("input.spectrumengine == 'plotly'",
     plotly::plotlyOutput("distPlotly", height = 500),
     helpText("Drag to pan, scroll or pinch to zoom, double-click or double-tap for the full spectrum, and tap a spectrum to read it. Box zoom is in the toolbar above the plot.")),
+uiOutput("spectradisplaynote"),
 selectInput("spectrumengine", "Plot Engine", choices = c("ggplot" = "ggplot", "plotly (interactive)" = "plotly"), selected = "ggplot", width = "220px"),
 tags$hr(),
 
@@ -154,6 +155,15 @@ splitLayout(cellWidths = c("50%", "50%"),
 tags$hr(),
 numericInput('plotwidth', "Download Width", step=1, value=5, min=1, max=20),
 numericInput('plotheight', "Download Height", step=1, value=5, min=1, max=20)
+),
+
+# Which spectra the Spectrum plot shows, to compare a few up close.
+tabPanel("Display",
+helpText("Tick the spectra to show on the Spectrum plot. Hidden spectra also leave the variance band, the Combo background and the y fit of a zoom."),
+actionButton("spectradisplayall", "Show all"),
+actionButton("spectradisplaynone", "Hide all"),
+uiOutput("spectradisplaycount"),
+rHandsontableOutput("spectradisplaytable")
 ),
 
 tabPanel("EnergyCal",

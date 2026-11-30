@@ -21,7 +21,8 @@
 # 19. Normalization defaults: every new curve starts on ROI +/- 8 keV around its line on the SNIP baseline, cut where the spectra's data end (zero padding ignored); a line with no window to centre starts on Total Counts of the SNIP baseline; Cal Curves loads the default on an element switch (placeholder models included), and saved or older CalTables keep their normalization
 # 20. Spectrum page element lines: K, L and M pickers take any number of elements, the markers are each series' lines scaled per series with one boxed label drawn in front, marker colours follow the element, and Absorption Edges mirrors the picked elements' absorption below zero with their edges labelled
 # 21. Spectrum page performance: loading spectra and energy alignment run no deconvolution, Deconvolute runs one, displays report the last run without starting one, and a zoomed plot draws only its window
-# 22. Spectrum page plotly engine: the interactive plot carries the ggplot plot's content as compact JSON; in the browser dragging pans, scrolling or pinching zooms and refits y, labels follow the view, a double-click returns to the full spectrum; on a touch screen one finger pans, two fingers zoom, a tap reads out a spectrum and a double tap returns to the full spectrum, without scrolling the page; every mode renders in the app with ggplot as the default
+# 22. Spectrum page plotly engine: the interactive plot carries the ggplot plot's content as compact JSON; in the browser dragging pans, scrolling or pinching zooms and refits y, labels follow the view, a double-click returns to the full spectrum; on a touch screen one finger pans, two fingers zoom, a tap reads out a spectrum and a double tap returns to the full spectrum, without scrolling the page; a Shiny redraw keeps the view and the handlers; every mode renders in the app with ggplot as the default
+# 23. Spectrum page Display tab: a tick table shows or hides spectra on the Spectrum plot (both engines, the variance band and a zoom's y fit), Show all/Hide all, a reminder while spectra are hidden, and new spectra show them all again
 # Usage: Rscript tests/release_check.R [path/to/cal.quant] [path/to/spectra_dir] [fp_quant] [examples_dir] [high_energy_mca]
 # Default paths point at local CloudCal Evaluation files; the exit status is nonzero if any check fails.
 
@@ -1572,7 +1573,10 @@ if (chrome22) {
     # The plot sits on a page taller than the window, so the touch checks can tell a pan of the plot from a scroll of the page.
     html22 <- file.path(tempdir(), "cloudcal_plotly_check.html")
     w22 <- plot22(); w22$width <- 1100; w22$height <- 560
-    htmltools::save_html(htmltools::tagList(htmltools::tags$meta(name = "viewport", content = "width=device-width, initial-scale=1"), w22, htmltools::tags$div(style = "height:2000px")), html22, libdir = "lib22")
+    # A second figure without spectrum B, as the Display tab would send, to redraw the plot the way plotly's R binding does in Shiny (Plotly.purge, newPlot, then the render hook).
+    redraw22 <- spectrumPlotly(data22[data22$Spectrum == "A", ], markers = spectrumLineMarkers(picks22), slots = c(Fe = 1L, Sr = 2L, Pb = 3L), edges = picks22)
+    redraw22_js <- htmltools::tags$script(htmltools::HTML(paste0("window.redraw22 = ", htmlwidgets:::toJSON(htmlwidgets:::createPayload(redraw22)), ";")))
+    htmltools::save_html(htmltools::tagList(htmltools::tags$meta(name = "viewport", content = "width=device-width, initial-scale=1"), w22, htmltools::tags$div(style = "height:2000px"), redraw22_js), html22, libdir = "lib22")
     browser22 <- function(){
         b <- chromote::ChromoteSession$new(width = 1150, height = 700); on.exit(b$close(), add = TRUE)
         b$Page$navigate(paste0("file://", html22)); b$Page$loadEventFired()
@@ -1608,8 +1612,17 @@ if (chrome22) {
         tap(centre); Sys.sleep(0.08); tap(centre); tdouble <- after()
         on_curve <- jsonlite::fromJSON(value("(function(){ var gd = document.querySelector('.js-plotly-plot'), L = gd._fullLayout, r = gd.getBoundingClientRect(), t = gd.data[0], i = t.x.findIndex(function(v){ return v >= 20; }); return JSON.stringify([r.left + L.xaxis._offset + L.xaxis.d2p(t.x[i]), r.top + L.yaxis._offset + L.yaxis.d2p(t.y[i]) + 5]); })()"))
         Sys.sleep(0.5); tap(on_curve); ttap <- after()
+        # A Shiny redraw while zoomed: the view stays, y refits to the spectrum left, and the handlers still answer a zoom and a double-click.
+        relayout("{'xaxis.range': [13.5, 15]}"); before <- state()
+        b$Runtime$evaluate("(function(){ var gd = document.querySelector('.js-plotly-plot'), p = window.redraw22, hook = p.jsHooks.render[0]; Plotly.purge(gd); gd.data = undefined; gd.layout = undefined; return Plotly.newPlot(gd, p.x).then(function(){ eval('(' + hook.code + ')').call({}, gd, p.x, hook.data); }); })()", awaitPromise = TRUE)
+        redrawn <- after()
+        relayout("{'xaxis.range': [5, 8]}"); rezoom <- state()
+        mouse("mousePressed", cx, cy, button = "left", buttons = 1, clickCount = 1); mouse("mouseReleased", cx, cy, button = "left", clickCount = 1)
+        mouse("mousePressed", cx, cy, button = "left", buttons = 1, clickCount = 2); mouse("mouseReleased", cx, cy, button = "left", clickCount = 2); rehome <- after()
+        spectra <- function() value("document.querySelector('.js-plotly-plot').data.filter(function(t){ return t.type === 'scattergl'; }).length")
         list(full = full, zoom = zoom, reset = reset, panned = panned, scrolled = scrolled, pinched = pinched, doubled = doubled,
-            tpanned = tpanned, tlifted = tlifted, tspread = tspread, tdouble = tdouble, ttap = ttap)
+            tpanned = tpanned, tlifted = tlifted, tspread = tspread, tdouble = tdouble, ttap = ttap,
+            before = before, redrawn = redrawn, rezoom = rezoom, rehome = rehome, spectra_after = spectra())
     }
     sec22 <- tryCatch(browser22(), error = function(e) list(error = conditionMessage(e)))
     if (!is.null(sec22$error)) message("    browser error: ", sec22$error)
@@ -1636,6 +1649,11 @@ if (chrome22) {
             isTRUE(all.equal(td$x, f$x, tolerance = 1e-3)) && isTRUE(all.equal(td$y, f$y, tolerance = 1e-3)) &&
             tt$hover > 0 && isTRUE(all.equal(tt$x, f$x, tolerance = 1e-3)) && tt$scroll == 0
     })
+    check("in a browser, a Shiny redraw of the plotly plot (purge and newPlot, as plotly's R binding does) keeps the viewer's zoom, refits y to the spectra drawn, and leaves zoom labels and the double-click reset working", {
+        bf <- sec22$before; rd <- sec22$redrawn; rz <- sec22$rezoom; rh <- sec22$rehome
+        isTRUE(all.equal(rd$x, bf$x, tolerance = 1e-6)) && rd$y[2] < bf$y[2] && isTRUE(sec22$spectra_after == 1) &&
+            "Fe K" %in% rz$labels && !"Fe K" %in% rd$labels && isTRUE(all.equal(rh$x, sec22$full$x, tolerance = 1e-3))
+    })
 } else message("  [SKIP] plotly browser check: no Chrome for chromote")
 sec22s <- new.env()
 try(testServer(app, {
@@ -1653,6 +1671,69 @@ check("the Spectrum page renders the plotly engine in the app for lines, absorpt
     ui22 <- htmltools::renderTags(htmltools::tagList(suppressWarnings(source("ui.R")$value)))$html
     isTRUE(sec22s$lines) && isTRUE(sec22s$edges) && isTRUE(sec22s$variance) && isTRUE(sec22s$legend) &&
         grepl('<option value="ggplot" selected>', ui22, fixed = TRUE) && grepl('id="distPlotly"', ui22, fixed = TRUE)
+})
+
+message("\n-- 23. Spectrum page Display tab --")
+e23 <- seq(0.7, 40, by = 0.02)
+pk23 <- function(mu, a, s = 0.08) a * exp(-0.5 * ((e23 - mu) / s)^2)
+spec23 <- function(name, fe, sr) data.frame(Spectrum = name, Energy = e23, CPS = 20 + pk23(6.40, fe) + pk23(14.17, sr))
+three23_file <- file.path(tempdir(), "cloudcal_display_three.rds"); saveRDS(rbind(spec23("A", 900, 300), spec23("B", 500, 120), spec23("C", 200, 60)), three23_file)
+other23_file <- file.path(tempdir(), "cloudcal_display_other.rds"); saveRDS(rbind(spec23("A", 900, 300), spec23("D", 400, 90)), other23_file)
+# The value rhandsontable sends when the table is edited.
+ticks23 <- function(spectra, show) list(data = lapply(seq_along(spectra), function(i) list(spectra[i], show[i])), changes = list(event = "afterChange"),
+    params = list(rClass = "data.frame", rColHeaders = list("Spectrum", "Show"), rRowHeaders = as.list(as.character(seq_along(spectra))), rColClasses = list(Spectrum = "character", Show = "logical")))
+check("a variance band over a single spectrum works: the band collapses onto it instead of failing on a one-column frame, with two spectra unchanged", {
+    one23 <- spec23("B", 500, 120); two23 <- rbind(one23, spec23("C", 200, 60))
+    all(vapply(1:3, function(nt) {
+        s1 <- suppressWarnings(spectra_stats(one23, nt, 10, 10.2, compress = "25 eV", energy.range = c(0.7, 40)))
+        s2 <- suppressWarnings(spectra_stats(two23, nt, 10, 10.2, compress = "25 eV", energy.range = c(0.7, 40)))
+        nrow(s1) == nrow(s2) && isTRUE(all.equal(s1$Min, s1$Max)) && all(s2$Max >= s2$Min) && any(s2$Max > s2$Min)
+    }, TRUE))
+})
+sec23 <- new.env()
+try(testServer(app, {
+    session$setInputs(filetype = "RData", energynudge = 0, file1 = file19(three23_file), normspectra = 1, compressplot = "25 eV", comptonminspectra = 10, comptonmaxspectra = 10.2,
+        compton_type = "Raw", deconvolutespectra = "Raw", showlegend = FALSE, variancespectrum = FALSE, spectrumlines_k = "Fe", spectrumedges = FALSE, autoscaley = TRUE, spectrumengine = "ggplot")
+    session$elapse(300)
+    table23 <- function(){ d <- jsonlite::fromJSON(as.character(output$spectradisplaytable))$x$data; if (is.data.frame(d)) setNames(d$Show, d$Spectrum) else setNames(as.logical(d[, 2]), d[, 1]) }
+    shown23 <- function() sort(unique(as.character(spectraPlotData()$Spectrum)))
+    sec23$table <- table23(); sec23$note_all <- output$spectradisplaynote
+    rev23 <- spectrumPlotlyInput()$x$layout$uirevision
+    session$setInputs(spectradisplaytable = ticks23(c("A", "B", "C"), c(TRUE, TRUE, FALSE))); session$elapse(100)
+    sec23$hidden <- spectraHidden(); sec23$shown <- shown23()
+    sec23$ggplot <- length(unique(ggplot2::ggplot_build(plotInput())$data[[1]]$group))
+    p23 <- spectrumPlotlyInput(); sec23$plotly <- vapply(Filter(function(t) identical(t$type, "scattergl"), p23$x$data), function(t) t$name, "")
+    sec23$same_view <- identical(p23$x$layout$uirevision, rev23)
+    sec23$count <- as.character(output$spectradisplaycount$html); sec23$note <- as.character(output$spectradisplaynote$html)
+    session$setInputs(variancespectrum = TRUE); session$elapse(100)
+    sec23$band <- c(max(spectraSummary()$Max), max(spectraSummary()$Min))
+    session$setInputs(spectradisplaytable = ticks23(c("A", "B", "C"), c(FALSE, TRUE, FALSE))); session$elapse(100)
+    sec23$band_one <- tryCatch({ ggplot2::ggplot_build(plotInput()); TRUE }, error = function(e) FALSE)
+    session$setInputs(variancespectrum = FALSE, spectradisplaytable = ticks23(c("A", "B", "C"), c(TRUE, TRUE, TRUE))); session$elapse(100)
+    ranges$x <- c(13.5, 15); ranges$y <- c(0, 330); session$elapse(100)
+    session$setInputs(spectradisplaytable = ticks23(c("A", "B", "C"), c(FALSE, TRUE, TRUE))); session$elapse(100)
+    sec23$refit <- ranges$y
+    session$setInputs(spectradisplaynone = 1); session$elapse(100)
+    sec23$none <- tryCatch({ plotInput(); "" }, error = function(e) conditionMessage(e)); sec23$none_table <- table23()
+    session$setInputs(spectradisplayall = 1); session$elapse(100)
+    sec23$all <- shown23(); sec23$all_table <- table23()
+    spectraHidden("Basalt-1"); sec23$renamed <- nrow(spectraShownRows(data.frame(Spectrum = c("Basalt.1", "Granite.2"), Energy = 1, CPS = 1)))
+    spectraHidden("B"); session$setInputs(file1 = file19(other23_file)); session$elapse(300)
+    sec23$reset <- c(length(spectraHidden()), shown23())
+}), silent = TRUE)
+check("the Display tab lists every spectrum ticked, and unticking one hides it from the ggplot and plotly plots (keeping the plotly view), with a count and a reminder on the Spectrum tab", {
+    identical(sec23$table, c(A = TRUE, B = TRUE, C = TRUE)) && is.null(sec23$note_all) &&
+        identical(sec23$hidden, "C") && identical(sec23$shown, c("A", "B")) && identical(sec23$ggplot, 2L) && identical(sort(sec23$plotly), c("A", "B")) && isTRUE(sec23$same_view) &&
+        grepl("Showing 2 of 3 spectra.", sec23$count, fixed = TRUE) && grepl("Showing 2 of 3 spectra. Choose them on the Display tab.", sec23$note, fixed = TRUE)
+})
+check("hidden spectra leave the variance band (which also draws for one spectrum) and a zoom's auto-scaled y axis refits to the spectra shown", {
+    isTRUE(all.equal(sec23$band, c(920, 520))) && isTRUE(sec23$band_one) &&
+        length(sec23$refit) == 2 && sec23$refit[1] == 0 && sec23$refit[2] > 140 && sec23$refit[2] < 150
+})
+check("Hide all leaves a message on the plot and unticks the table, Show all brings every spectrum back, names match through make.names(), and new spectra show them all again", {
+    grepl("Every spectrum is hidden", sec23$none, fixed = TRUE) && identical(unname(sec23$none_table), c(FALSE, FALSE, FALSE)) &&
+        identical(sec23$all, c("A", "B", "C")) && identical(unname(sec23$all_table), c(TRUE, TRUE, TRUE)) &&
+        identical(sec23$renamed, 1L) && identical(sec23$reset, c("0", "A", "D"))
 })
 
 n_fail <- sum(!unlist(results))

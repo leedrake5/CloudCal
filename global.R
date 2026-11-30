@@ -975,10 +975,14 @@ plotlyColour <- function(colour, alpha=1){
 # - As in the ggplot engine, an element's absorption curve shows only while one of its edges (any shell) is in view. Each edge in view of its picked series is labelled; an element whose edges in view all belong to other series is labelled once at its highest point as "<El> absorption" (opts.edgeGroups).
 # - Labels sit in rows with a leader to their line. Each label is sized from its text and the plot's width in pixels, and takes the first row it fits in, so labels never overlap.
 # - Touch screens: touches that start on a plot panel are handled here, since plotly.js has no pinch and its own touch drag swallows taps. One finger pans; two fingers zoom around their midpoint and pan as they move (with Auto-scale Y the y axis follows the window as it zooms); a tap shows the hover readout; a double tap returns to the full spectrum. The page doesn't scroll or zoom under those touches, while touches on the margins still scroll the page and the axes, legend and toolbar keep plotly's own touch handling. Labels update when the fingers lift. In the absorption panel, touch moves only the energy axis, as the mouse does.
-# The handlers are bound once per plot and read the latest options, since Shiny redraws reuse the element.
+# - A redraw from Shiny (an element picked, spectra shown or hidden on the Display tab) keeps the viewer's view, and with Auto-scale Y on refits the y axis to the window as a zoom does. plotly's R binding redraws with Plotly.purge() and newPlot(), which drops both the view (so uirevision never applies) and the plot's event handlers, so the view is recorded after every move and put back here, unless the opening view changed (opts.home: new spectra, units or view, or a ggplot zoom).
+# The plotly event handlers are bound again on every render, since purge() removes them; the touch listeners belong to the element and are bound once. All of them read the latest options.
 SPECTRUM_PLOTLY_JS <- paste(c(
     "function(el, x, opts) {",
     "  el._spectrumOpts = opts;",
+    "  var redrawn = el._spectrumRendered === true, keep = redrawn && el._spectrumHome === opts.home ? el._spectrumView : null;",
+    "  el._spectrumRendered = true;",
+    "  el._spectrumHome = opts.home;",
     "  var ink = '#0b0b0b';",
     "  function arr(v) { return (v === null || v === undefined) ? [] : [].concat(v); }",
     "  function rows(items, perPx, charPx) {",
@@ -1042,15 +1046,20 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "    });",
     "    return {annotations: ann, traces: traces, shown: shown};",
     "  }",
-    "  function refresh(reset) {",
-    "    var o = el._spectrumOpts, xr = el._fullLayout.xaxis.range, x0 = Math.min(xr[0], xr[1]), x1 = Math.max(xr[0], xr[1]);",
+    "  function record() {",
+    "    var L = el._fullLayout;",
+    "    if (L && L.xaxis && L.yaxis) el._spectrumView = {x: L.xaxis.range.slice(), y: L.yaxis.range.slice()};",
+    "  }",
+    "  function refresh(reset, view) {",
+    "    var o = el._spectrumOpts, xr = view ? view.x : el._fullLayout.xaxis.range, x0 = Math.min(xr[0], xr[1]), x1 = Math.max(xr[0], xr[1]);",
     "    var width = x1 - x0, last = el._spectrumWidth, zoomed = last !== undefined && Math.abs(width - last) > 1e-6 * Math.max(width, last);",
     "    el._spectrumWidth = width;",
     "    var fit = reset || zoomed;",
     "    var l = labels(o, x0, x1), update = {annotations: l.annotations};",
+    "    if (view) { update['xaxis.range'] = view.x.slice(); update['yaxis.range'] = view.y.slice(); }",
     "    if (fit && o.autoscale) { var y = fitY(o, x0, x1); if (y) update['yaxis.range'] = y; }",
     "    el._spectrumBusy = true;",
-    "    var done = function() { el._spectrumBusy = false; };",
+    "    var done = function() { el._spectrumBusy = false; record(); };",
     "    var call = l.traces.length > 0 ? Plotly.update(el, {visible: l.shown}, update, l.traces) : Plotly.relayout(el, update);",
     "    call.then(done, done);",
     "  }",
@@ -1058,22 +1067,28 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "    Plotly.Fx.unhover(el);",
     "    Plotly.relayout(el, {'xaxis.autorange': true, 'yaxis.autorange': true});",
     "  }",
-    "  if (!el._spectrumBound) {",
-    "    el._spectrumBound = true;",
-    "    el.classList.add('spectrum-touch');",
-    "    if (!document.getElementById('spectrum-touch-style')) {",
-    "      var css = document.createElement('style');",
-    "      css.id = 'spectrum-touch-style';",
-    "      css.textContent = '.spectrum-touch .nsewdrag { touch-action: none; }';",
-    "      document.head.appendChild(css);",
-    "    }",
-    "    el.on('plotly_relayout', function(ev) {",
-    "      if (el._spectrumBusy || el._spectrumGesture || !ev) return;",
-    "      var reset = ev['xaxis.autorange'] === true || ev['yaxis.autorange'] === true;",
-    "      var moved = reset || Object.keys(ev).some(function(k) { return k.indexOf('xaxis.range') === 0; });",
-    "      if (moved) refresh(reset);",
-    "    });",
-    "    el.on('plotly_doubleclick', home);",
+    "  if (el.removeListener) {",
+    "    if (el._spectrumRelayout) el.removeListener('plotly_relayout', el._spectrumRelayout);",
+    "    if (el._spectrumDouble) el.removeListener('plotly_doubleclick', el._spectrumDouble);",
+    "  }",
+    "  el._spectrumRelayout = function(ev) {",
+    "    if (el._spectrumBusy || el._spectrumGesture || !ev) return;",
+    "    var reset = ev['xaxis.autorange'] === true || ev['yaxis.autorange'] === true;",
+    "    var moved = reset || Object.keys(ev).some(function(k) { return k.indexOf('xaxis.range') === 0; });",
+    "    if (moved) refresh(reset); else record();",
+    "  };",
+    "  el._spectrumDouble = home;",
+    "  el.on('plotly_relayout', el._spectrumRelayout);",
+    "  el.on('plotly_doubleclick', el._spectrumDouble);",
+    "  el.classList.add('spectrum-touch');",
+    "  if (!document.getElementById('spectrum-touch-style')) {",
+    "    var css = document.createElement('style');",
+    "    css.id = 'spectrum-touch-style';",
+    "    css.textContent = '.spectrum-touch .nsewdrag { touch-action: none; }';",
+    "    document.head.appendChild(css);",
+    "  }",
+    "  if (!el._spectrumTouch) {",
+    "    el._spectrumTouch = true;",
     "    var g = null, frame = null, pending = null, lastTap = null;",
     "    function local(t) { var b = el.getBoundingClientRect(); return [t.clientX - b.left, t.clientY - b.top]; }",
     "    function panelAt(p) { var a = el._fullLayout.yaxis2; return a && p[1] >= a._offset && p[1] <= a._offset + a._length ? 'xy2' : 'xy'; }",
@@ -1149,7 +1164,7 @@ SPECTRUM_PLOTLY_JS <- paste(c(
     "    el.addEventListener('touchend', end, {capture: true, passive: false});",
     "    el.addEventListener('touchcancel', end, {capture: true, passive: false});",
     "  }",
-    "  refresh(false);",
+    "  refresh(redrawn, keep);",
     "}"), collapse="\n")
 
 # A plotly version of the Spectrum plot with the ggplot engine's content: the spectra as lines in ggplot's colours (or in variance mode the min-max band and the dashed mean), the Combo background line, the picked element lines with boxed labels, and with edges (list(K=, L=, M=) of picked elements) their absorption in a panel under the spectra. Element lines are placed relative to the plot area, and the labels are rebuilt for each window in the browser (SPECTRUM_PLOTLY_JS), so both stay in view as it zooms. Zoom, pan and axis stretching run in the browser; xlim and ylim set the opening view, and revision keeps the viewer's zoom across redraws until it changes.
@@ -1216,9 +1231,10 @@ spectrumPlotly <- function(data, summary=NULL, variance=FALSE, legend=FALSE, yla
     # Dragging pans (box zoom stays in the toolbar); the wheel, and a trackpad pinch, zoom around the cursor. plotly's own double-click reset is off: a double-click or double tap returns to the full spectrum through SPECTRUM_PLOTLY_JS.
     p <- plotly::as_widget(list(data=traces, layout=layout, config=list(scrollZoom=TRUE, doubleClick=FALSE, displaylogo=FALSE)))
     attr(p$x, "TOJSON_FUNC") <- plotlyJSON
-    # The spectra are the first traces added, so their indices are 0 to spectrum_traces - 1.
+    # The spectra are the first traces added, so their indices are 0 to spectrum_traces - 1. home names the opening view: a redraw with the same one keeps the viewer's view.
+    home <- paste(revision, paste(format(xlim, digits=10), collapse=","), paste(format(ylim, digits=10), collapse=","), sep="|")
     htmlwidgets::onRender(p, SPECTRUM_PLOTLY_JS, data=list(autoscale=isTRUE(autoscale), spectra=I(seq_len(spectrum_traces) - 1L),
-        lineGroups=line_groups, edgeGroups=edge_groups, grey=SPECTRUM_LINE_GREY))
+        lineGroups=line_groups, edgeGroups=edge_groups, grey=SPECTRUM_LINE_GREY, home=home))
 }
 
 Hodder.v.old <- function(y)
@@ -3186,13 +3202,14 @@ spectra_stats <- function(spectra.frame, norm.type, norm.min, norm.max, compress
     
     
     
+    # drop=FALSE keeps a single spectrum's column a frame, so a band over one shown spectrum works.
     data.sum <- data.frame(
     Energy = data.processed$Energy,
-    Min = apply(data.processed[,-1], 1, min),
-    Max = apply(data.processed[,-1], 1, max),
-    Mean = apply(data.processed[,-1], 1, mean),
-    Median = apply(data.processed[,-1], 1, median),
-    SD = apply(data.processed[,-1], 1, sd), stringsAsFactors=FALSE)
+    Min = apply(data.processed[,-1, drop=FALSE], 1, min),
+    Max = apply(data.processed[,-1, drop=FALSE], 1, max),
+    Mean = apply(data.processed[,-1, drop=FALSE], 1, mean),
+    Median = apply(data.processed[,-1, drop=FALSE], 1, median),
+    SD = apply(data.processed[,-1, drop=FALSE], 1, sd), stringsAsFactors=FALSE)
     
     data.sum$SDMin <- data.sum$Mean - data.sum$SD
     data.sum$SDMax <- data.sum$Mean + data.sum$SD
@@ -3518,7 +3535,8 @@ spectra_simp_trans_xrf <- function(spectra, energy.min=0.2, energy.max=40, compr
     
     first.pass.t <- as.data.frame(data.table::transpose(first.pass), stringsAsFactors=FALSE)
     names <- as.vector(unlist(first.pass.t[1,]))
-    first.pass.t.frame <- first.pass.t[-1,]
+    # drop=FALSE keeps one spectrum's column a frame, so the variance band works with a single spectrum.
+    first.pass.t.frame <- first.pass.t[-1, , drop=FALSE]
     colnames(first.pass.t.frame) <- names
     first.pass.t.frame <- apply(first.pass.t.frame, 2, as.numeric)
     
@@ -3570,7 +3588,8 @@ spectra_tc_trans_xrf <- function(spectra, energy.min=0.7, energy.max=37, compres
     
     first.pass.t <- as.data.frame(data.table::transpose(first.pass), stringsAsFactors=FALSE)
     names <- as.vector(unlist(first.pass.t[1,]))
-    first.pass.t.frame <- first.pass.t[-1,]
+    # drop=FALSE keeps one spectrum's column a frame, so the variance band works with a single spectrum.
+    first.pass.t.frame <- first.pass.t[-1, , drop=FALSE]
     colnames(first.pass.t.frame) <- names
     first.pass.t.frame <- apply(first.pass.t.frame, 2, as.numeric)
     
@@ -3627,7 +3646,8 @@ spectra_comp_trans_xrf <- function(spectra, energy.min=0.7, energy.max=37, norm.
     
     first.pass.t <- as.data.frame(data.table::transpose(first.pass), stringsAsFactors=FALSE)
     names <- as.vector(unlist(first.pass.t[1,]))
-    first.pass.t.frame <- first.pass.t[-1,]
+    # drop=FALSE keeps one spectrum's column a frame, so the variance band works with a single spectrum.
+    first.pass.t.frame <- first.pass.t[-1, , drop=FALSE]
     colnames(first.pass.t.frame) <- names
     first.pass.t.frame <- apply(first.pass.t.frame, 2, as.numeric)
     

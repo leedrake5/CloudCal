@@ -1594,6 +1594,67 @@ shinyServer(function(input, output, session) {
             # Spectrum plot: ranges holds the zoom window (NULL shows the full range).
             ranges <- reactiveValues(x = NULL, y = NULL)
 
+            # Display tab: which spectra the Spectrum plot shows. The hidden names are kept rather than the shown ones, so every spectrum shows until it is hidden; new spectra or a new calibration show them all again. spectraDisplayRev redraws the table when its ticks change from outside it.
+            spectraHidden <- reactiveVal(character(0))
+            spectraDisplayRev <- reactiveVal(0)
+            observeEvent(list(input$file1, input$calfileinput, input$filetype, input$beamno), {
+                spectraHidden(character(0))
+                spectraDisplayRev(isolate(spectraDisplayRev()) + 1)
+            }, ignoreInit = TRUE, priority = 100)
+
+            # Every loaded spectrum, in the plot's order.
+            spectraNames <- reactive({
+                unique(as.character(dataHold()$Spectrum))
+            })
+
+            # The rows of a spectra frame (long format with a Spectrum column) for the spectra the Display tab shows. Names also match through make.names(), which some loaders apply to spectrum names, so a hidden spectrum stays hidden in every view.
+            spectraShownRows <- function(frame){
+                hidden <- spectraHidden()
+                if(length(hidden) == 0 || !is.data.frame(frame) || !"Spectrum" %in% names(frame)) return(frame)
+                spectra <- unique(as.character(frame$Spectrum))
+                drop <- spectra[spectra %in% hidden | make.names(spectra) %in% make.names(hidden)]
+                if(length(drop) == 0) return(frame)
+                frame[!as.character(frame$Spectrum) %in% drop, , drop=FALSE]
+            }
+
+            output$spectradisplaytable <- renderRHandsontable({
+                spectraDisplayRev()
+                spectra <- spectraNames()
+                frame <- data.frame(Spectrum=spectra, Show=!spectra %in% isolate(spectraHidden()), stringsAsFactors=FALSE)
+                rhandsontable(frame, rowHeaders=NULL, height=min(520, 40 + 24 * nrow(frame)), colWidths=c(380, 70)) %>%
+                    hot_col("Spectrum", readOnly=TRUE) %>%
+                    hot_cols(columnSorting=TRUE)
+            })
+
+            # A tick or untick in the table shows or hides that spectrum; the table is matched by name, so sorting it changes nothing.
+            observeEvent(input$spectradisplaytable, {
+                frame <- tryCatch(hot_to_r(input$spectradisplaytable), error=function(e) NULL)
+                if(!is.data.frame(frame) || !all(c("Spectrum", "Show") %in% names(frame))) return()
+                hidden <- sort(unique(as.character(frame$Spectrum[!(as.logical(frame$Show) %in% TRUE)])))
+                if(!identical(hidden, spectraHidden())) spectraHidden(hidden)
+            })
+            observeEvent(input$spectradisplayall, {
+                spectraHidden(character(0))
+                spectraDisplayRev(spectraDisplayRev() + 1)
+            })
+            observeEvent(input$spectradisplaynone, {
+                spectraHidden(sort(spectraNames()))
+                spectraDisplayRev(spectraDisplayRev() + 1)
+            })
+
+            spectraDisplayCount <- function(){
+                spectra <- spectraNames()
+                paste0("Showing ", sum(!spectra %in% spectraHidden()), " of ", length(spectra), " spectra.")
+            }
+            output$spectradisplaycount <- renderUI({
+                helpText(spectraDisplayCount())
+            })
+            # On the Spectrum tab, a reminder while some spectra are hidden.
+            output$spectradisplaynote <- renderUI({
+                if(length(intersect(spectraHidden(), spectraNames())) == 0) return(NULL)
+                helpText(paste(spectraDisplayCount(), "Choose them on the Display tab."))
+            })
+
             # Element lines picked on the Spectrum page for the K, L and M series.
             spectrumLineMarkersSelected <- reactive({
                 spectrumLineMarkers(list(K=input$spectrumlines_k, L=input$spectrumlines_l, M=input$spectrumlines_m))
@@ -1630,6 +1691,19 @@ shinyServer(function(input, output, session) {
                 frame[frame$Energy >= min(ranges$x) - pad & frame$Energy <= max(ranges$x) + pad, , drop=FALSE]
             }
 
+            # The y range that fits the spectra inside an energy window (to zero, plus 5% headroom, and room for the absorption curves while they are shown), or NULL when the window holds no spectra.
+            spectrumFitY <- function(plot_data, xr){
+                if(!is.data.frame(plot_data) || !all(c("Energy", "CPS") %in% names(plot_data)) || length(xr) != 2 || !all(is.finite(xr))) return(NULL)
+                win_cps <- plot_data$CPS[plot_data$Energy >= min(xr) & plot_data$Energy <= max(xr)]
+                win_cps <- win_cps[is.finite(win_cps)]
+                if(length(win_cps) == 0) return(NULL)
+                y_top <- max(win_cps)
+                y_bot <- min(0, min(win_cps))
+                pad <- 0.05 * (y_top - y_bot)
+                if(!is.finite(pad) || pad == 0) pad <- 0.05 * abs(y_top)
+                spectrumEdgeRoom(c(y_bot, y_top + pad))
+            }
+
             # A zoom window keeps room below zero for the absorption curves while they are shown.
             spectrumEdgeRoom <- function(y){
                 if(isTRUE(input$spectrumedges) && length(y) == 2 && all(is.finite(y))) y[1] <- min(y[1], -(SPECTRUM_EDGE_DEPTH + 0.05) * y[2])
@@ -1649,7 +1723,7 @@ shinyServer(function(input, output, session) {
             spectraSummaryNormal <- reactive({
 
                 spectra_stats(
-                    spectra.frame=dataHold(),
+                    spectra.frame=spectraShownRows(dataHold()),
                     norm.type=input$normspectra,
                     norm.min=comptonmin_d(),
                     norm.max=comptonmax_d(),
@@ -1662,7 +1736,7 @@ shinyServer(function(input, output, session) {
 
             spectraSummaryDeconvolution <- reactive({
                 spectra_stats(
-                    spectra.frame=dataHoldDeconvolutionSpectra(),
+                    spectra.frame=spectraShownRows(dataHoldDeconvolutionSpectra()),
                     norm.type=input$normspectra,
                     norm.min=comptonmin_d(),
                     norm.max=comptonmax_d(),
@@ -1674,7 +1748,7 @@ shinyServer(function(input, output, session) {
             # Baseline summary from the per-spectrum baselines, so spectra_stats normalizes each spectrum before building the Mean/SD bands, giving a normalization-respecting average background.
             spectraSummaryBaseline <- reactive({
                 spectra_stats(
-                    spectra.frame=dataHoldDeconvolutionBaselinePerSpectrum(),
+                    spectra.frame=spectraShownRows(dataHoldDeconvolutionBaselinePerSpectrum()),
                     norm.type=input$normspectra,
                     norm.min=comptonmin_d(),
                     norm.max=comptonmax_d(),
@@ -1686,7 +1760,7 @@ shinyServer(function(input, output, session) {
             # Combo's main spectra are the per-spectrum reconstruction (net peaks on baseline); the background is shown separately by the dotted overlay (comboBaselineLine).
             spectraSummaryCombo <- reactive({
                 spectra_stats(
-                    spectra.frame=dataHoldDeconvolutionCombo(),
+                    spectra.frame=spectraShownRows(dataHoldDeconvolutionCombo()),
                     norm.type=input$normspectra,
                     norm.min=comptonmin_d(),
                     norm.max=comptonmax_d(),
@@ -1695,9 +1769,9 @@ shinyServer(function(input, output, session) {
                     )
             })
 
-            # Single background line for the Combo overlay: each spectrum's baseline is normalized first, then averaged per energy into one curve.
+            # Single background line for the Combo overlay: each shown spectrum's baseline is normalized first, then averaged per energy into one curve.
             comboBaselineLine <- reactive({
-                per <- just_spectra_summary_apply(spectra.frame=dataHoldDeconvolutionBaselinePerSpectrum(), compress=input$compressplot, normalization=input$normspectra, min=comptonmin_d(), max=comptonmax_d(), compton.type=input$compton_type, energy.range=energyRangeCache(), deconvolution=dataHoldDeconvolution())
+                per <- just_spectra_summary_apply(spectra.frame=spectraShownRows(dataHoldDeconvolutionBaselinePerSpectrum()), compress=input$compressplot, normalization=input$normspectra, min=comptonmin_d(), max=comptonmax_d(), compton.type=input$compton_type, energy.range=energyRangeCache(), deconvolution=dataHoldDeconvolution())
                 if(is.null(per) || !all(c("Energy", "CPS") %in% names(per)) || nrow(per)==0) return(NULL)
                 aggregate(CPS ~ Energy, data=per[, c("Energy", "CPS")], FUN=mean)
             })
@@ -1743,7 +1817,7 @@ shinyServer(function(input, output, session) {
             })
 
 
-            spectraPlotData <- reactive({
+            spectraPlotDataAll <- reactive({
 
                 if(input$deconvolutespectra=="Net"){
                     spectraPlotDataDeconvolution()
@@ -1755,6 +1829,16 @@ shinyServer(function(input, output, session) {
                     spectraPlotDataNormal()
                 }
 
+            })
+
+            # The spectra the Spectrum plot draws: those the Display tab shows. Every view, the zoom's y fit and the download draw from here.
+            spectraPlotData <- reactive({
+                data <- spectraPlotDataAll()
+                if(length(spectraHidden()) == 0 || !is.data.frame(data)) return(data)
+                data <- spectraShownRows(data)
+                # shiny:: because jsonlite's validate() masks Shiny's here.
+                shiny::validate(shiny::need(nrow(data) > 0, "Every spectrum is hidden. Choose spectra to show on the Display tab."))
+                data
             })
             
             spectraWithLabels <- reactive({
@@ -1848,7 +1932,7 @@ shinyServer(function(input, output, session) {
 
             })
 
-            # The interactive engine: the ggplot plot's content drawn by plotly in the browser (spectrumPlotly), opening at any ggplot zoom. Its view resets only when the units or the spectra change, so picking elements or toggling edges keeps the viewer's zoom.
+            # The interactive engine: the ggplot plot's content drawn by plotly in the browser (spectrumPlotly), opening at any ggplot zoom. Its view resets only when the units, the view or the loaded spectra change, so picking elements, toggling edges or showing and hiding spectra keeps the viewer's zoom.
             spectrumPlotlyInput <- reactive({
                 req(!is.null(input$showlegend), !is.null(input$variancespectrum))
                 variance <- isTRUE(input$variancespectrum) && !isTRUE(input$showlegend)
@@ -1860,7 +1944,7 @@ shinyServer(function(input, output, session) {
                     # A ggplot zoom leaves room below zero for its mirrored absorption curves; plotly draws them in their own panel, so that room is dropped.
                     xlim=ranges$x, ylim=if(isTRUE(input$spectrumedges) && length(ranges$y) == 2) c(max(0, min(ranges$y)), max(ranges$y)) else ranges$y,
                     autoscale=isTRUE(input$autoscaley),
-                    revision=paste(yLabel(), input$deconvolutespectra, variance, paste(sort(unique(as.character(data$Spectrum))), collapse="|")))
+                    revision=paste(yLabel(), input$deconvolutespectra, variance, paste(spectraNames(), collapse="|")))
             })
 
             output$distPlotly <- plotly::renderPlotly({
@@ -1891,29 +1975,17 @@ shinyServer(function(input, output, session) {
 
                 ranges$x <- c(coords$xmin, coords$xmax)
 
-                # Auto-scale Y fits the y axis to the spectra inside the brushed x window so a small peak fills the frame; with it off, the brushed height is kept.
-                auto_y <- isTRUE(input$autoscaley) &&
-                    !is.null(plot_data) &&
-                    all(c("Energy", "CPS") %in% names(plot_data)) &&
-                    all(is.finite(c(coords$xmin, coords$xmax)))
-                if (auto_y) {
-                    in_win <- plot_data$Energy >= coords$xmin &
-                              plot_data$Energy <= coords$xmax
-                    win_cps <- plot_data$CPS[in_win]
-                    win_cps <- win_cps[is.finite(win_cps)]
-                    if (length(win_cps) > 0) {
-                        y_top <- max(win_cps)
-                        y_bot <- min(0, min(win_cps))
-                        pad <- 0.05 * (y_top - y_bot)
-                        if (!is.finite(pad) || pad == 0) pad <- 0.05 * abs(y_top)
-                        ranges$y <- spectrumEdgeRoom(c(y_bot, y_top + pad))
-                    } else {
-                        ranges$y <- c(coords$ymin, coords$ymax)
-                    }
-                } else {
-                    ranges$y <- c(coords$ymin, coords$ymax)
-                }
+                # Auto-scale Y fits the y axis to the spectra inside the brushed x window so a small peak fills the frame; with it off, or with no spectra in the window, the brushed height is kept.
+                fit <- if(isTRUE(input$autoscaley)) spectrumFitY(plot_data, c(coords$xmin, coords$xmax))
+                ranges$y <- if(!is.null(fit)) fit else c(coords$ymin, coords$ymax)
             })
+
+            # With Auto-scale Y on, a zoomed plot refits its y axis to the spectra shown when spectra are shown or hidden.
+            observeEvent(spectraHidden(), {
+                if(length(ranges$x) != 2 || !isTRUE(input$autoscaley)) return()
+                fit <- spectrumFitY(tryCatch(spectraPlotData(), error=function(e) NULL), ranges$x)
+                if(!is.null(fit)) ranges$y <- fit
+            }, ignoreInit = TRUE)
 
             # Double-click the spectrum to reset the zoom.
             observeEvent(input$plot1_dblclick, {
